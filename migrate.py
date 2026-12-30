@@ -1,6 +1,8 @@
 """Retire the previous Parts Library UI without moving designs or user folders."""
 
 import json
+import os
+import select
 import re
 import shutil
 import subprocess
@@ -55,6 +57,28 @@ def retire_folders(index, root):
     return removed
 
 
+def wait_for_exit():
+    # A one-shot upgrade only. Wait on kernel process handles without polling.
+    while True:
+        result = subprocess.run(
+            ["pgrep", "-u", str(os.getuid()), "-x", "solidcraft"],
+            text=True,
+            capture_output=True,
+        )
+        if result.returncode == 1:
+            return
+        result.check_returncode()
+        for pid in result.stdout.split():
+            try:
+                fd = os.pidfd_open(int(pid))
+            except ProcessLookupError:
+                continue
+            try:
+                select.select([fd], [], [])
+            finally:
+                os.close(fd)
+
+
 def detach():
     # Respect an open GUI's ownership of its preferences, including recovery data.
     path = HOME / ".local/share/solidcraft/app.ron"
@@ -75,7 +99,15 @@ def detach():
     data[key] = json.dumps(saved, ensure_ascii=False)
     with tempfile.TemporaryDirectory(dir=path.parent) as tmp:
         dest = Path(tmp) / "prefs"
-        write(dest, data)
+        # Keep the rest of the preferences file byte-for-byte intact.
+        pattern = r'("solidcraft\.prefs"\s*:\s*)"(?:[^"\\]|\\.)*"'
+        updated, count = re.subn(
+            pattern, lambda m: m[1] + json.dumps(data[key], ensure_ascii=False), raw
+        )
+        if count != 1 or json.loads(re.sub(r",\s*}$", "}", updated.strip())) != data:
+            raise ValueError("SolidCraft の設定形式を確認してください。")
+        dest.write_text(updated)
+        shutil.copymode(path, dest)
         if path.read_text() != raw or running("solidcraft", "-x"):
             raise SystemExit(75)
         shutil.copy2(path, LIB / "before-ribbon.ron")
@@ -131,9 +163,7 @@ def retire():
                         "--user",
                         "--collect",
                         "--quiet",
-                        "--property=Restart=on-failure",
-                        "--property=RestartSec=20s",
-                        "--property=RestartPreventExitStatus=1",
+                        "--unit=solidcraft-detach-legacy",
                         sys.executable,
                         "-B",
                         str(LIB / "app/migrate.py"),
@@ -145,6 +175,7 @@ def retire():
 
 if __name__ == "__main__":
     if sys.argv[1:] == ["--detach"]:
+        wait_for_exit()
         detach()
     else:
         retire()

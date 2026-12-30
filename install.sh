@@ -22,6 +22,10 @@ py=/usr/bin/python3
 if [[ "$mode" == --verify ]]; then
     exec "$py" deploy.py --verify
 fi
+if [[ -L "$base/app/ribbon.py" && "$mode" != --check ]]; then
+    [[ "$base/app/ribbon.py" -ef ribbon.py ]] || fail "別の開発元にリンク済みです。そのリポジトリから更新してください。"
+    mode=--link
+fi
 if [[ "$mode" == --link && ! -e .git ]]; then
     fail "--link は開発用の Git 作業ツリー専用です。"
 fi

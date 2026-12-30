@@ -178,12 +178,12 @@ def render(db, root, page, cache):
     <header><svg viewBox="0 0 24 24" width="32" height="32" fill="none" stroke="white" stroke-width="1.8"><path d="M12 2 22 7.5v10L12 23 2 17.5v-10zM2 7.5l10 5.3 10-5.3M12 13v10"/></svg><b>Fusion Cloud</b> / SolidCraft <small>{time.strftime("%m月%d日 %H:%M")} 時点</small><button onclick="location.reload()">更新</button></header>
     <h1>ライブラリの同期状況</h1>
     <p>Ctrl+S はローカル保存です。「別の設計として保存」では新しい SC で編集を続けます。「コピーを保存」では元の SC に残ります。</p>
-    <details><summary>保存・取り込み・一時停止の使い方</summary>
-    <ol><li>「↓ 受け取る」で設計を選びます。最新の一覧が必要なときは「一覧を更新」を押してください。</li><li>Fusion は自動起動しません。閉じている間は SC だけを保存し、送信・変換時に F3D を作ります。</li>
-    <li>「↑ 送る」で保存した SC を選び、保存方法と対象の版を確認して確定します。自動送信を有効にした設計も Fusion が閉じている間は送信を保留します。</li>
+    <details><summary>保存・取り込みの使い方</summary>
+    <ol><li>リボンの「Fusion Cloud」で設計を選び、「受け取る」を押します。最新の一覧が必要なときは「一覧を更新」を押してください。</li><li>Fusion は自動起動しません。閉じている間は SC だけを保存し、送信・変換時に F3D を作ります。</li>
+    <li>保存した SC を選び、「保存先を選ぶ」で保存方法と対象の版を確認して確定します。自動送信を有効にした設計も Fusion が閉じている間は送信を保留します。</li>
     <li>「形状版」は現在の形状と対応するジョイントを再構成し、SC を埋め込みます。Fusion の元の加工履歴は引き継ぎません。</li>
     <li>F3D または F3Z をライブラリに追加すると SC を別名で作ります。</li>
-    <li>ファイルマネージャーで対象を右クリックし、スクリプトから同期の停止・再開や再試行ができます。</li></ol></details>
+    </ol></details>
     <div class="tools"><nav>{buttons}</nav><input type="search" aria-label="設計名・フォルダを検索" placeholder="設計名・フォルダを検索"></div><small id="count"></small><section>""",
     ]
     for rel, r in sorted(
@@ -221,7 +221,7 @@ def render(db, root, page, cache):
             status = "取込済み" if dest else "Fusion ファイル"
         if state == "ready" and r.get("localOnly"):
             status = "ローカル保存済み"
-            note = "<p>クラウド未送信。送信するには「↑ 送る」で選択してください。</p>"
+            note = "<p>クラウド未送信。送信するにはリボンの「保存先を選ぶ」を開いてください。</p>"
             if dest and dest.is_file():
                 link = f'<a href="{dest.as_uri()}">前回の F3D ↗</a>'
         c = r.get("cloud")
