@@ -23,6 +23,7 @@ def kind(value):
     value = value.split("::")[-1].removesuffix("Feature").replace("_", "").lower()
     return {
         "spatialsketch": "sketch",
+        "movebody": "move",
         "circularpattern": "pattern",
         "rectangularpattern": "pattern",
     }.get(value, value)
@@ -62,6 +63,12 @@ def trace(report, model, audit=None):
     retained = [x["id"] for x in features if x["id"] not in imports]
     total = max(len(records), history.get("total", 0) - structural, len(actual or []))
     nodes = []
+    # Some archives group emitted records by component; ordinals refer to
+    # the unfiltered Fusion timeline, not to their order in the report.
+    ordinals = Counter(x.get("ordinal") for x in records)
+    relative = len(records) == len(positions) and [
+        x.get("ordinal") for x in records
+    ] == list(range(len(positions)))
     for i, r in enumerate(records):
         ids = r.get("output_ids", [])
         t = kind(r["kind"])
@@ -81,17 +88,27 @@ def trace(report, model, audit=None):
             and kind(by_id[ids[-1]]["type"]) == t
             and all(kind(by_id[j]["type"]) in (t, "sketch") for j in ids)
         )
+        index = i
         if actual is not None:
-            ok = (
-                ok
-                and i < len(actual)
-                and kind(actual[i][1]) == t
-                and actual[i][2] is False
-                and actual[i][3] == 0
+            index = positions[i] if relative else r.get("ordinal")
+            valid = (
+                type(index) is int
+                and 0 <= index < len(audit["history"])
+                and ordinals[r.get("ordinal")] == 1
             )
+            entry = audit["history"][index] if valid else None
+            ok = bool(
+                ok
+                and entry
+                and kind(entry[1]) == t
+                and entry[2] is False
+                and entry[3] == 0
+            )
+            if not valid:
+                index = -1
         nodes.append(
             dict(
-                index=positions[i] if i < len(positions) else i,
+                index=index,
                 source=r.get("source_id"),
                 kind=r["kind"],
                 ids=ids,
@@ -100,7 +117,9 @@ def trace(report, model, audit=None):
             )
         )
     matched = sum(x["matched"] for x in nodes)
-    exact_order = [j for n in nodes for j in n["ids"]] == retained
+    exact_order = [j for n in nodes for j in n["ids"]] == retained and (
+        audit is None or [n["index"] for n in nodes] == positions
+    )
     complete = bool(
         total
         and matched == total
@@ -142,27 +161,50 @@ LITERAL = re.compile(r"\s*([-+]?(?:\d+\.?\d*|\.\d+)(?:[Ee][+-]?\d+)?)\s*(mm|deg)
 
 
 def binding_commands(model, graph, dimensions):
-    """Recover lost parameter links by owner, unit and value, never by translated names."""
+    """Rebind unique literal dimensions even inside a structured SC feature field."""
+    from copy import deepcopy
+    from collections import defaultdict
+
     params = {p["name"]: p for p in model.get("params", [])}
     by_id = {x["id"]: x for x in model["features"]}
+    owners = defaultdict(list)
+    for d in dimensions:
+        owners[d.get("index"), kind(d["type"])].append(d)
+
+    def literals(value, path):
+        if isinstance(value, dict):
+            for key, v in value.items():
+                if key not in (
+                    "name",
+                    "id",
+                    "component",
+                    "body",
+                    "bodies",
+                    "body_names",
+                    "type",
+                    "file",
+                    "sketch",
+                    "profiles",
+                    "param",
+                ):
+                    yield from literals(v, path + [key])
+        elif isinstance(value, list):
+            for i, v in enumerate(value):
+                yield from literals(v, path + [i])
+        elif isinstance(value, str) and (m := LITERAL.fullmatch(value)):
+            yield path, m
+
     commands = []
     for node in graph["nodes"]:
         if not node["matched"]:
             continue
-        owner = [
-            d
-            for d in dimensions
-            if d.get("index") == node["index"] and kind(d["type"]) == kind(node["kind"])
-        ]
+        owner = owners[node["index"], kind(node["kind"])]
+        if not owner:
+            continue
+        proposals = []
         for feature in node["ids"]:
             x = by_id[feature]
-            fields = {}
-            for key, value in x.items():
-                if key in ("name", "body", "component", "type"):
-                    continue
-                m = LITERAL.fullmatch(value) if isinstance(value, str) else None
-                if not m:
-                    continue
+            for path, m in literals(x, []):
                 scale = 10 if m[2] == "mm" else 180 / math.pi
                 candidates = [
                     d
@@ -175,9 +217,21 @@ def binding_commands(model, graph, dimensions):
                     continue
                 name = candidates[0]["name"]
                 if params.get(name, {}).get("unit") == m[2]:
-                    fields[key] = name
-            if fields:
-                commands.append(("timeline.edit", dict(feature=feature, set=fields)))
+                    proposals.append((name, feature, path))
+        # A source parameter and two identical literals are ambiguous in either direction.
+        counts = Counter(name for name, _, _ in proposals)
+        patches = defaultdict(dict)
+        for name, feature, path in proposals:
+            if counts[name] != 1:
+                continue
+            fields = patches[feature]
+            fields.setdefault(path[0], deepcopy(by_id[feature][path[0]]))
+            container = fields
+            for index in path[:-1]:
+                container = container[index]
+            container[path[-1]] = name
+        for feature, fields in patches.items():
+            commands.append(("timeline.edit", dict(feature=feature, set=fields)))
     return commands
 
 
@@ -259,5 +313,17 @@ def compile_history(folder, model, report, *, reference=None):
                 except (RuntimeError, ValueError, subprocess.SubprocessError) as exc:
                     graph["error"] = str(exc)[:350]
                     out.unlink(missing_ok=True)
+    if audit:
+        from operation_links import operation_map, optional
+
+        links = operation_map(
+            audit,
+            optional(folder, "dimensions", []),
+            optional(folder, "targets", {}),
+            document(model),
+            graph,
+            optional(folder, "mapping", {}),
+        )
+        graph.update(links)
     write(folder / "history.json", graph)
     return summary

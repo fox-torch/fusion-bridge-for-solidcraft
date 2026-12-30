@@ -16,7 +16,7 @@ UNITS = HOME / ".config/systemd/user"
 MODULES = """solid link library cloud_library folder_exchange version_save offline_parts
 archive_index cloud_sync part_edit auto_export sync_page watch_library live_sync
 design_history library_model folder_tree view_actions receive_progress ribbon
-assembly native whole migrate source_bundle history_engine""".split()
+assembly native whole migrate source_bundle history_engine operation_links""".split()
 
 
 def files():

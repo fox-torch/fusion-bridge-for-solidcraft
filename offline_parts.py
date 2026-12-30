@@ -215,7 +215,7 @@ def replay_assembly(original, src):
 
     f = new_project()
     local = f / "input.f3d"
-    for name in ("original.json", "dimensions.json", "aliases.json"):
+    for name in ("original.json", "dimensions.json", "targets.json", "aliases.json"):
         if (original / name).is_file():
             shutil.copyfile(original / name, f / name)
     shutil.copyfile(original / "base.f3d", local)
@@ -262,7 +262,7 @@ def editable_download(original, src):
         raise ValueError("加工を変換できません。")
     if not same_solids(original / "baseline.sc", f / "model.sc"):
         raise ValueError("受信した形状が異なります。")
-    for name in ("original.json", "dimensions.json"):
+    for name in ("original.json", "dimensions.json", "targets.json"):
         if (original / name).is_file():
             shutil.copyfile(original / name, f / name)
     timeline = compile_history(
@@ -315,7 +315,7 @@ def replay_copy(original, connect, progress, cancelled):
         ) from exc
     if cancelled():
         return
-    for name in ("original.json", "dimensions.json"):
+    for name in ("original.json", "dimensions.json", "targets.json"):
         if (original / name).is_file():
             shutil.copyfile(original / name, f / name)
     if connect and not (

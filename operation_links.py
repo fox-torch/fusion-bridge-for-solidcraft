@@ -1,0 +1,654 @@
+"""Trace source operations and parameter owners independently of translator coverage."""
+
+from collections import Counter, defaultdict
+import re
+import shutil
+import subprocess
+
+from assembly import audit_at, document, match
+from link import new_project, read, write, rpc
+from solid import check
+
+
+def optional(folder, name, default):
+    path = folder / (name + ".json")
+    return read(path) if path.is_file() else default
+
+
+def param_paths(feature, names):
+    """Find parameter names inside expressions, nested profiles and sketch constraints."""
+
+    def walk(item, path):
+        if isinstance(item, dict):
+            for key, value in item.items():
+                if key not in (
+                    "id",
+                    "type",
+                    "name",
+                    "body",
+                    "bodies",
+                    "body_names",
+                    "file",
+                    "component",
+                    "meshes",
+                ):
+                    yield from walk(value, path + [key])
+        elif isinstance(item, list):
+            for i, value in enumerate(item):
+                yield from walk(value, path + [i])
+        elif isinstance(item, str):
+            for token in set(re.findall(r"[^\W\d]\w*", item)) & names:
+                yield token, path
+
+    yield from walk(feature, [])
+
+
+def operation_map(audit, dimensions, targets, model, graph, mapping):
+    """One entry per Fusion timeline index, keeping missing or ambiguous edges visible."""
+    from history_engine import kind
+
+    timeline = audit["history"]
+    ops = [
+        dict(
+            index=i,
+            name=name,
+            type=typ.split("::")[-1],
+            suppressed=suppressed,
+            health=health,
+            features=[],
+            dimensions=[],
+            links=[],
+        )
+        for i, (name, typ, suppressed, health) in enumerate(timeline)
+    ]
+    by_id = {x["id"]: x for x in model.get("features", [])}
+    params = {x["name"] for x in model.get("params", [])}
+    names = Counter(d["name"] for d in dimensions)
+    for node in graph.get("nodes", []):
+        i = node["index"]
+        if not (
+            0 <= i < len(ops)
+            and node["matched"]
+            and kind(ops[i]["type"]) == kind(node["kind"])
+        ):
+            continue
+        if all(k in by_id for k in node["ids"]):
+            ops[i]["features"] = node["ids"]
+            ops[i]["source"] = node.get("source")
+    standalone = []
+    for d in dimensions:
+        i = d.get("index")
+        entry = dict(d, paths=[])
+        if (
+            type(i) is not int
+            or not 0 <= i < len(ops)
+            or names[d["name"]] != 1
+            or kind(d["type"]) != kind(ops[i]["type"])
+        ):
+            standalone.append(entry)
+            continue
+        ops[i]["dimensions"].append(entry)
+    joints = {str(j["id"]): j for j in model.get("assembly", {}).get("joints", [])}
+    by_joint = defaultdict(list)
+    occurrences = mapping.get("occurrences", {})
+    suffixes = defaultdict(list)
+    for key in occurrences:
+        parts = key.split("+")
+        for i in range(len(parts)):
+            suffixes["+".join(parts[i:])].append(key)
+
+    def unique_path(path):
+        options = suffixes.get(path, [])
+        return options[0] if len(options) == 1 else None
+
+    # IDs from a previous load are not traversal indices. Re-check both endpoints.
+    connections = defaultdict(list)
+    for key in mapping.get("mapping", {}):
+        if key in joints:
+            sc = joints[key]
+            connections[
+                (
+                    sc.get("kind", sc.get("type")),
+                    sc["a"]["occurrence"],
+                    sc["b"]["occurrence"],
+                )
+            ].append(key)
+    for j in audit.get("joints", []):
+        if j["a"] not in occurrences or j["b"] not in occurrences:
+            continue
+        keys = connections.get(
+            (j["type"], occurrences[j["a"]], occurrences[j["b"]]), []
+        )
+        by_joint[(j["group"], j["name"])].append((j, keys))
+    occurrence_ids = {x["id"] for x in model.get("occurrences", [])}
+    counts = Counter((op["type"], op["name"]) for op in ops)
+    group_names = Counter(v["name"] for v in audit.get("groups", []))
+    components = {x["id"]: x["component"] for x in model.get("occurrences", [])}
+    # A BaseFeature is a precise imported body, not an editable SC operation.
+    imports = defaultdict(list)
+    for fid, x in by_id.items():
+        if x["type"] == "import" and not x.get("suppressed"):
+            imports[x.get("component", 0)].append(fid)
+
+    def owner_keys(meta):
+        if meta.get("root"):
+            return {0}
+        ids = {components.get(occurrences.get(p)) for p in meta.get("owners", [])}
+        return ids if None not in ids else set()
+
+    base_owners = Counter(
+        cid
+        for o in ops
+        if o["type"] == "BaseFeature"
+        for cid in owner_keys(targets.get(str(o["index"]), {}))
+    )
+    # Older assemblies store individual rigid constraints but no reverse group map.
+    rigid = dict(mapping.get("rigidGroups", {}))
+    if not rigid and mapping.get("groups"):
+        candidates = [
+            j
+            for key, j in joints.items()
+            if key not in mapping["mapping"] and j.get("kind") == "rigid"
+        ]
+        for group in audit.get("groups", []):
+            members = {occurrences.get(k) for k in group["members"]}
+            if None in members or group.get("suppressed") or len(members) < 2:
+                continue
+            matches = [
+                j
+                for j in candidates
+                if {j["a"]["occurrence"], j["b"]["occurrence"]} <= members
+            ]
+            if (
+                len(matches) == len(members) - 1
+                and {j[k]["occurrence"] for j in matches for k in ("a", "b")} == members
+            ):
+                rigid[group["name"]] = [j["id"] for j in matches]
+    aliases = defaultdict(list)
+    for name in params:
+        alias = re.fullmatch(r"F(\d+)_[a-zA-Z]+_(d\d+)", name)
+        if alias:
+            aliases[int(alias[1]) - 1, alias[2]].append(name)
+    for op in ops:
+        typ, name = op["type"], op["name"]
+        meta = targets.get(str(op["index"]), {})
+        paths = defaultdict(list)
+        for fid in op["features"]:
+            for param, path in param_paths(by_id[fid], params):
+                paths[param].append(dict(feature=fid, path=path))
+        for item in op["dimensions"]:
+            parameter = item["name"]
+            item["paths"] = paths[parameter]
+            choices = aliases[op["index"], parameter]
+            if len(choices) == 1:
+                item["scParam"] = choices[0]
+            elif item["paths"]:
+                item["scParam"] = parameter
+            item["driven"] = any(
+                v.get("driven") and v.get("name") == item["name"]
+                for v in meta.get("constraints", [])
+            )
+        if typ == "BaseFeature":
+            ids = owner_keys(meta)
+            if ids and all(
+                base_owners[cid] == 1 and len(imports[cid]) == 1 for cid in ids
+            ):
+                op["links"].extend(
+                    "取込形状 #" + str(imports[cid][0]) for cid in sorted(ids)
+                )
+        elif typ == "Occurrence":
+            key = unique_path(meta.get("path"))
+            oid = mapping.get("occurrences", {}).get(key)
+            if oid in occurrence_ids:
+                op["links"].append("配置 #" + str(oid))
+        elif typ in ("Joint", "AsBuiltJoint"):
+            group = "joints" if typ == "Joint" else "asBuiltJoints"
+            pairs = by_joint[(group, meta.get("name", name))]
+            if meta.get("a") and meta.get("b"):
+                pairs = [
+                    (j, ids)
+                    for j, ids in pairs
+                    if all(
+                        j[k] == meta[k] or j[k].endswith("+" + meta[k])
+                        for k in ("a", "b")
+                    )
+                ]
+            elif counts[(typ, name)] != 1:
+                pairs = []
+            if len(pairs) == 1 and len(pairs[0][1]) == 1:
+                op["links"].append("ジョイント #" + pairs[0][1][0])
+        elif typ == "RigidGroup" and group_names[name] == 1:
+            for jid in rigid.get(name, []):
+                if str(jid) in joints:
+                    op["links"].append("剛性拘束 #" + str(jid))
+    return dict(operations=ops, unassigned=standalone)
+
+
+def reconcile_placements(old, current, ids):
+    """Handle session-specific Fusion aliases only when the match is one-to-one."""
+
+    def signature(key, values):
+        count, pose = values[key]
+        return key.rpartition("+")[0], count, tuple(pose)
+
+    found = {
+        k: ids[k]
+        for k in current.keys() & old.keys()
+        if k in ids and old[k] == current[k]
+    }
+    remaining = defaultdict(list)
+    for k in old.keys() - current.keys():
+        remaining[signature(k, old)].append(k)
+    new = current.keys() - old.keys()
+    counts = Counter(signature(k, current) for k in new)
+    for k in new:
+        sig = signature(k, current)
+        if len(remaining[sig]) == counts[sig] == 1 and remaining[sig][0] in ids:
+            found[k] = ids[remaining[sig][0]]
+    return found
+
+
+def inventory(f, scan=None):
+    from history_engine import trace
+
+    source = scan or f
+    model_path = f / ("baseline.sc" if (f / "baseline.sc").is_file() else "model.sc")
+    doc = document(model_path)
+    graph = optional(f, "history", {})
+    report = optional(f, "dutchman", {})
+    if (source / "cloud-audit.json").is_file() or (source / "original.json").is_file():
+        audit = audit_at(source)
+    else:
+        records = (report.get("history") or {}).get("features", [])
+        audit = dict(
+            history=[[x.get("name", ""), x["kind"], None, None] for x in records]
+        )
+    mapping = optional(f, "mapping", {})
+    if (
+        mapping
+        and audit.get("occ")
+        and scan
+        and ((f / "original.json").exists() or (f / "cloud-audit.json").exists())
+    ):
+        try:
+            old = audit_at(f)
+            old_ids = match(model_path, old, mapping.get("wrapper", False))[0]
+            mapping["occurrences"] = reconcile_placements(
+                old["occ"], audit["occ"], old_ids
+            )
+        except (ValueError, KeyError, RuntimeError):
+            mapping.pop("occurrences", None)
+    if mapping and not mapping.get("occurrences") and audit.get("occ"):
+        try:
+            mapping["occurrences"] = match(
+                model_path, audit, mapping.get("wrapper", False)
+            )[0]
+        except (ValueError, KeyError, RuntimeError):
+            pass
+    if report and (not graph or (scan and not graph["summary"]["audited"])):
+        graph = trace(
+            report, doc, audit if (source / "original.json").is_file() else None
+        )
+    dims = optional(source, "dimensions", [])
+    return operation_map(
+        audit, dims, optional(source, "targets", {}), doc, graph, mapping
+    )
+
+
+def archive(f):
+    info = read(f / "fusion.json")
+    if info.get("linked") or info.get("four"):
+        return None
+    for name in ("input.f3d", "base.f3d"):
+        path = f / name
+        if path.is_file() and not path.is_symlink():
+            return path
+    return None
+
+
+def scan_archive(f, session, progress):
+    from auto_export import digest
+
+    source = archive(f)
+    check(source, "独立した F3D がありません。")
+    progress("取得時の F3D の複製を確認中")
+    stage = new_project()
+    local = stage / "input.f3d"
+    shutil.copyfile(source, local)
+    sha = digest(local)
+    info = read(f / "fusion.json")
+    check(
+        sha == digest(source)
+        and (
+            source.name != "input.f3d"
+            or not info.get("sourceSHA256")
+            or sha == info["sourceSHA256"]
+        ),
+        "元の F3D が変わっています。",
+    )
+    session.connect(False)
+    progress("Fusion の全操作と寸法を照合中")
+    rpc("operation_scan", project=stage.name)
+    check(
+        (stage / "dimensions.json").is_file(), "Fusion から寸法の一覧を取得できません。"
+    )
+    write(stage / "identity.json", dict(sha=sha, project=f.name))
+    return stage
+
+
+def edit_copy(f, stage, edits, progress, cancelled):
+    from auto_export import digest
+    from solid import pull, measures
+    from offline_parts import editable_download
+    import math
+
+    identity = read(stage / "identity.json")
+    check(
+        identity["project"] == f.name
+        and identity["sha"] == digest(stage / "input.f3d") == digest(archive(f)),
+        "選択時の設計が変わっています。",
+    )
+    valid = {
+        d["name"]
+        for x in inventory(f, stage)["operations"]
+        for d in x["dimensions"]
+        if not d["driven"] and not x["suppressed"]
+    }
+    check(edits and set(edits) <= valid, "寸法と加工の対応を確認してください。")
+    write(stage / "operation-edits.json", edits)
+    progress("複製で寸法を変更し、F3D を再読込中")
+    report = rpc("operation_copy", project=stage.name)
+    check(
+        report.get("verified") and set(report["checked"]) == set(edits),
+        "F3D の再読込に失敗しました。",
+    )
+    if cancelled():
+        return
+    progress("再計算した形状と SolidCraft のボディを照合中")
+    if report["occurrences"]:
+        import assembly
+
+        out = new_project()
+        shutil.copyfile(stage / "edited.f3d", out / "base.f3d")
+        shutil.copyfile(stage / "after.json", out / "original.json")
+        src = dict(
+            name="copy",
+            native=True,
+            linked=0,
+            stats=read(stage / "after.json")["stats"],
+        )
+        write(out / "source.json", src)
+        assembly.import_assembly(out, src, None, progress=progress, cancelled=cancelled)
+        if cancelled():
+            return
+        mapping = read(out / "mapping.json")
+        check(
+            not mapping["missing"]
+            and mapping["groups"] == len(read(stage / "after.json")["groups"]),
+            "再計算後のジョイントまたは剛性グループを復元できません。",
+        )
+    else:
+        out = pull(local=stage / "edited.f3d")
+    data = read(out / "fusion.json")
+    remaining = measures(out / "model.sc")
+    for item in read(stage / "after-shape.json"):
+        i = next(
+            (
+                i
+                for i, b in enumerate(remaining)
+                if b["closed"]
+                and math.isclose(
+                    b["volume_mm3"], item["volume"], rel_tol=1e-4, abs_tol=0.001
+                )
+                and all(
+                    abs(x - y) < 0.01
+                    for k in ("min", "max")
+                    for x, y in zip(b["bbox"][k], item["bbox"][k])
+                )
+            ),
+            None,
+        )
+        check(i is not None, "再計算したボディの体積または外形が一致しません。")
+        remaining.pop(i)
+    check(not remaining and data["native"], "再計算後の構成が異なります。")
+    for old, new in (
+        ("after", "original"),
+        ("after-dimensions", "dimensions"),
+        ("targets", "targets"),
+    ):
+        if (stage / (old + ".json")).exists():
+            shutil.copyfile(stage / (old + ".json"), out / (new + ".json"))
+    if cancelled():
+        return
+    if not report["occurrences"] and not data["joints"]:
+        progress("変更後の履歴を SolidCraft で再計算中")
+        try:
+            candidate = editable_download(
+                out, dict(name="copy", version="", revision=0, parent="")
+            )
+            candidate_info = read(candidate / "fusion.json")
+            if candidate_info.get("timeline", {}).get("replayed"):
+                out, data = candidate, candidate_info
+        except (
+            RuntimeError,
+            ValueError,
+            OSError,
+            subprocess.SubprocessError,
+            KeyError,
+        ):
+            pass
+    if not data.get("offlinePart") and not data.get("assembly"):
+        data.update(geometryMode="solid")
+        data["warnings"].append(
+            "加工寸法は「操作の対応と寸法」から編集できます。SC は形状を表示しています。"
+        )
+    for key in ("version", "parent", "revision"):
+        data.pop(key, None)
+    data.update(
+        name=read(f / "fusion.json")["name"].removesuffix("（寸法変更）")
+        + "（寸法変更）",
+        branch=True,
+        operationCopy=True,
+        origin=f.name,
+        sourceSHA256=digest(archive(out)),
+    )
+    write(out / "fusion.json", data)
+    write(out / "operation-result.json", report)
+    return out
+
+
+def scan_linked(f, version, hub, session, progress, cancelled):
+    """Inspect a pinned assembly without exporting, resolving to latest or saving it."""
+    from link import BASE
+    from cloud_library import fusion_running
+    import time
+
+    info = read(f / "fusion.json")
+    check(
+        info.get("linked") and version and version == info.get("version"),
+        "受取時の版を確認できません。",
+    )
+    owned = not fusion_running()
+    session.connect(True)
+    active = rpc("hubs", timeout=60)["active"]
+    stage = new_project()
+    switched = False
+    if hub and active != hub:
+        check(
+            owned, "Fusion の作業中のハブは切り替えません。対象のハブを開いてください。"
+        )
+        owner = read(BASE / "started.json")["owner"]
+        rpc("version_hub", fromHub=active, toHub=hub, owner=owner, timeout=120)
+        switched = True
+    try:
+
+        def observe():
+            if cancelled():
+                (stage / "receive.stop").touch(exist_ok=True)
+
+        progress("指定版の参照先と全加工を読み取り中")
+        try:
+            response = rpc(
+                "snapshot",
+                project=stage.name,
+                version=version,
+                part=True,
+                operationsOnly=True,
+                watchReceive=True,
+                on_wait=observe,
+            )
+        finally:
+            if (stage / "receive-close.json").exists():
+                for _ in range(10):
+                    if rpc("release_receive", project=stage.name, timeout=30):
+                        break
+                    time.sleep(0.2)
+                else:
+                    raise RuntimeError("参照先の文書を閉じられません。")
+        if cancelled() or response.get("cancelled"):
+            return
+        actual = read(stage / "original.json")
+        baseline = audit_at(f)
+        check(
+            response["version"] == version
+            and response["parent"] == info["parent"]
+            and baseline["stats"] == actual["stats"]
+            and [x[1:] for x in baseline["history"]]
+            == [x[1:] for x in actual["history"]],
+            "受取時の構成と異なるため紐付けを止めました。",
+        )
+        return stage
+    finally:
+        if switched:
+            rpc("version_hub", fromHub=hub, toHub=active, owner=owner, timeout=120)
+
+
+def library_map(f, scan=None):
+    """Reuse only a read-only, revision-specific index for the same SC baseline."""
+    from auto_export import digest
+    from link import LIB
+
+    info = read(f / "fusion.json")
+    reference = f / ("baseline.sc" if (f / "baseline.sc").is_file() else "model.sc")
+    cache = LIB / "operation-index" / (f.name + ".json")
+    key = dict(version=info.get("version"), model=digest(reference), schema=2)
+    if not scan and cache.is_file():
+        try:
+            previous = read(cache)
+            if previous["key"] == key:
+                return previous["data"]
+        except (OSError, ValueError, KeyError):
+            pass
+    data = inventory(f, scan)
+    if scan:
+        cache.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
+        write(cache, dict(key=key, data=data))
+    return data
+
+
+def review_copy(f, row, scope, job, session, progress, allow):
+    from cloud_library import fusion_running
+
+    available = bool(archive(f))
+    stage = None
+    if available and (allow or fusion_running()):
+        stage = scan_archive(f, session, progress)
+    elif row.linked and row.version and scope and allow:
+        stage = scan_linked(
+            f, row.version, scope["hub"], session, progress, job.cancelled
+        )
+    try:
+        if job.cancelled():
+            return
+        progress("加工・配置・ジョイントの対応を照合中")
+        data = library_map(f, stage)
+        fields = {} if available and stage else local_fields(f, data)
+        if fields:
+            data["localFields"] = fields
+            expressions = {
+                x["name"]: x["expr"] for x in document(f / "model.sc").get("params", [])
+            }
+            for op in data["operations"]:
+                for dim in op["dimensions"]:
+                    if dim["name"] in fields:
+                        dim["expr"] = expressions[fields[dim["name"]]]
+        edits = job.review_operations(
+            row.name, data, bool(fields or (available and stage)), available
+        )
+        if not edits or job.cancelled():
+            return
+        if fields:
+            return edit_sc(f, fields, edits, row.path, progress, job.cancelled)
+        check(
+            available and stage is not None,
+            "寸法の編集には単独の F3D と Fusion が必要です。",
+        )
+        return edit_copy(f, stage, edits, progress, job.cancelled)
+    finally:
+        # Only our unpublished scratch stage. The original and the new project are independent.
+        if stage is not None and not (stage / "operation-edits.json").exists():
+            shutil.rmtree(stage, ignore_errors=True)
+
+
+def local_fields(f, data):
+    """Enable only fields whose SC parameters have a verified writeback route."""
+    info = read(f / "fusion.json")
+    if info.get("four"):
+        from whole import controls
+
+        allowed = {name for name, _ in controls(f)}
+    elif info.get("timeline", {}).get("replayed") and info.get("offlinePart"):
+        allowed = {p["name"] for p in document(f / "model.sc").get("params", [])}
+    else:
+        return {}
+    return {
+        d["name"]: d["scParam"]
+        for op in data["operations"]
+        for d in op["dimensions"]
+        if d.get("scParam") in allowed and not op["suppressed"] and not d.get("driven")
+    }
+
+
+def edit_sc(f, fields, edits, path, progress, cancelled):
+    from solid import run, INSPECT
+    from auto_export import duplicate
+    from library import safe
+    from tempfile import TemporaryDirectory
+    from pathlib import Path
+
+    check(
+        edits and set(edits) <= fields.keys(),
+        "SC で一意に特定できない寸法が含まれます。",
+    )
+    info = read(f / "fusion.json")
+    progress("SolidCraft で寸法を変更して再計算中")
+    with TemporaryDirectory() as temp:
+        work = Path(temp)
+        out = work / "source.sc"
+        commands = [
+            ("parameters.change", dict(name=fields[name], expression=value))
+            for name, value in edits.items()
+        ]
+        # parameters.change recomputes its dependents. The validator below also
+        # checks the full saved model before it can appear in the library.
+        run(commands + INSPECT, f / "model.sc", out)
+        if cancelled():
+            return
+        if info.get("four"):
+            from whole import edits as validate
+
+            changes = validate(f, out)
+            check(
+                set(edits) <= set(changes["dimensions"]),
+                "変更が寸法に反映されていません。",
+            )
+        else:
+            from part_edit import plan_part
+
+            changes = plan_part(f, work)
+            check(set(edits) <= set(changes), "変更が寸法に反映されていません。")
+        if cancelled():
+            return
+        target = path.with_name(safe(path.stem) + "（寸法変更）.sc")
+        new, _ = duplicate(target, f, source=out, exact=True)
+        return new

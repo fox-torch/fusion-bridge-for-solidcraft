@@ -37,7 +37,7 @@ def transfer(job, requests, locations, local, allow):
 
             progress("確認中")
             try:
-                if operation == "recompute":
+                if operation in ("recompute", "operations"):
                     from offline_parts import replay_copy
                     from cloud_library import fusion_running
 
@@ -48,12 +48,25 @@ def transfer(job, requests, locations, local, allow):
                         and not db["files"].get(rel, {}).get("cloud", {}).get("head"),
                         "受取元の設計を確認してください。",
                     )
-                    f = replay_copy(
-                        row.f,
-                        session.connect if allow or fusion_running() else None,
-                        progress,
-                        job.cancelled,
-                    )
+                    if operation == "operations":
+                        import operation_links as links
+
+                        f = links.review_copy(
+                            row.f,
+                            row,
+                            locations.get(row.folder),
+                            job,
+                            session,
+                            progress,
+                            allow,
+                        )
+                    else:
+                        f = replay_copy(
+                            row.f,
+                            session.connect if allow or fusion_running() else None,
+                            progress,
+                            job.cancelled,
+                        )
                     if not f or job.cancelled():
                         break
                     dest = library.place(f, list(Path(rel).parent.parts))

@@ -257,6 +257,10 @@ class Library(G.Window):
         note_scroll.set_vexpand(True)
         note_scroll.set_min_content_height(90)
         note_scroll.add(textview)
+        self.operations = button(
+            "操作の対応と寸法…",
+            lambda: self.run_requests([(self.row, "operations", None)]),
+        )
         self.recompute = button(
             "元の F3D から履歴編集用コピーを作る…", self.recompute_history
         )
@@ -281,6 +285,7 @@ class Library(G.Window):
             self.ref,
             self.editions,
             note_scroll,
+            self.operations,
             self.recompute,
             self.source,
             actions,
@@ -651,6 +656,25 @@ class Library(G.Window):
         self.row = r = rows[0] if rows else None
         if r:
             self.require_choice = False
+        self.operations.set_visible(
+            bool(
+                len(rows) == 1
+                and r.f
+                and r.path
+                and not r.rec.get("cloud", {}).get("head")
+                and not r.rec.get("cloud", {}).get("pending")
+                and any(
+                    (r.f / name).is_file()
+                    for name in (
+                        "original.json",
+                        "cloud-audit.json",
+                        "input.f3d",
+                        "base.f3d",
+                        "dutchman.json",
+                    )
+                )
+            )
+        )
         self.recompute.set_visible(len(rows) == 1 and r.can_recompute)
         self.source.set_visible(
             bool(len(rows) == 1 and r.version and r.folder in self.locations)
@@ -1344,6 +1368,199 @@ class Library(G.Window):
         finally:
             dlg.destroy()
 
+    def operation_dialog(self, title, data, editable, available):
+        dialog = G.Dialog(title="操作の対応と寸法", transient_for=self, modal=True)
+        dialog.set_default_size(935, 570)
+        dialog.add_button("閉じる", G.ResponseType.CANCEL)
+        area = dialog.get_content_area()
+        area.set_spacing(10)
+        area.set_border_width(15)
+        ops = data["operations"]
+        linked = sum(
+            bool(
+                x["features"]
+                or x["links"]
+                or any(d.get("scParam") for d in x["dimensions"])
+            )
+            for x in ops
+        )
+        total = sum(len(x["dimensions"]) for x in ops)
+        area.add(label(title, "heading"))
+        area.add(
+            label(
+                f"受取時の操作 {len(ops)} 件　SC と対応 {linked} 件　F3D 寸法 {total} 件　対応未確認の寸法 {len(data['unassigned'])} 件"
+            )
+        )
+        if data.get("localFields"):
+            note = f"SC の寸法 {len(data['localFields'])} 件を編集できます。受取時の設計から別の SC を作成します。元ファイルと参照先は変更しません。"
+        elif editable:
+            note = "式を変更すると、取得時の F3D から別の SC を作ります。受取後の SC 編集は含みません。クラウドには送信しません。"
+        elif available:
+            note = "保存済みの対応を表示しています。寸法を編集するには「今回だけ Fusion の起動を許可」を選んで開き直してください。"
+        else:
+            note = "参照専用です。外部参照を含む設計は、参照先の設計を個別に選択してください。"
+        area.add(label(note, "small"))
+        search = G.SearchEntry()
+        search.set_placeholder_text("操作名・種類・寸法名・対応先で検索")
+        area.add(search)
+        store = G.ListStore(str, str, str, str, str, str, bool, str)
+        rows = []
+        for op in ops:
+            links = op["links"] + ["加工 #" + str(v) for v in op["features"]]
+            for dim in op["dimensions"] or [{}]:
+                state = " / ".join(links) or "F3D のみ"
+                if dim.get("paths"):
+                    state = " / ".join(
+                        "#" + str(x["feature"]) + " " + ".".join(map(str, x["path"]))
+                        for x in dim["paths"]
+                    )
+                if dim.get("scParam"):
+                    state = dim["scParam"] + (
+                        "　" + state if links or dim.get("paths") else ""
+                    )
+                name = dim.get("name", "")
+                expr = dim.get("expr") or ""
+                enabled = bool(
+                    editable
+                    and (not data.get("localFields") or name in data["localFields"])
+                    and name
+                    and expr
+                    and not op["suppressed"]
+                    and not dim.get("driven")
+                )
+                if editable and name and not enabled and not dim.get("driven"):
+                    state = "参照のみ　" + state
+                if op["suppressed"]:
+                    state = "抑制中"
+                if dim.get("driven"):
+                    state = "参照寸法"
+                rows.append(
+                    [
+                        str(op["index"] + 1),
+                        op["name"] or "—",
+                        op["type"],
+                        state,
+                        name,
+                        dim.get("role") or "",
+                        enabled,
+                        expr,
+                    ]
+                )
+        for dim in data["unassigned"]:
+            rows.append(
+                [
+                    "—",
+                    dim.get("feature") or "—",
+                    dim["type"],
+                    "対応未確認",
+                    dim["name"],
+                    dim.get("role") or "",
+                    False,
+                    dim.get("expr") or "",
+                ]
+            )
+        edits = {}
+        action = (
+            dialog.add_button("変更したコピーを作成", G.ResponseType.OK)
+            if editable
+            else None
+        )
+        if action:
+            action.set_sensitive(False)
+        tree = G.TreeView(model=store)
+        tree.set_enable_search(False)
+        tree.set_tooltip_column(3)
+        for index, field in enumerate(
+            ("順", "操作", "種類", "SolidCraft との対応", "寸法", "用途", "式")
+        ):
+            renderer = G.CellRendererText()
+            renderer.set_property("ellipsize", Pango.EllipsizeMode.END)
+            col = G.TreeViewColumn(field, renderer, text=index if index < 6 else 7)
+            col.set_resizable(True)
+            col.set_sizing(G.TreeViewColumnSizing.FIXED)
+            col.set_fixed_width((46, 142, 132, 164, 67, 142, 145)[index])
+            if index == 6:
+                col.set_expand(True)
+            tree.append_column(col)
+        scroll = G.ScrolledWindow()
+        scroll.set_vexpand(True)
+        scroll.add(tree)
+        area.add(scroll)
+        bar = box()
+        tag = label("寸法を選択")
+        entry = G.Entry()
+        entry.set_hexpand(True)
+        entry.set_max_length(2048)
+        entry.set_sensitive(False)
+        entry.set_placeholder_text("変更する寸法を選択してください")
+        pack(bar, tag, entry)
+        if action:
+            area.add(bar)
+        current = [None]
+        originals = {x[4]: x[7] for x in rows if x[6]}
+        selection = tree.get_selection()
+
+        def select(*_):
+            current[0] = None
+            _, it = selection.get_selected()
+            enabled = it is not None and store[it][6]
+            tag.set_text(store[it][4] if enabled else "参照専用")
+            entry.set_sensitive(enabled)
+            entry.set_text(store[it][7] if enabled else "")
+            current[0] = it if enabled else None
+
+        def changed(*_):
+            it = current[0]
+            if it is None:
+                return
+            key = store[it][4]
+            value = entry.get_text().strip()
+            store[it][7] = value
+            if value == originals[key]:
+                edits.pop(key, None)
+            else:
+                edits[key] = value
+            action.set_sensitive(bool(edits) and all(edits.values()))
+            action.set_label(f"変更したコピーを作成（{len(edits)} 件）")
+
+        def refresh(*_):
+            current[0] = None
+            store.clear()
+            query = search.get_text().casefold().split()
+            for r in rows:
+                if all(q in " ".join(r[:6] + [r[7]]).casefold() for q in query):
+                    store.append(r[:7] + [edits.get(r[4], r[7])])
+
+        entry.connect("changed", changed)
+        selection.connect("changed", select)
+        search.connect("search-changed", refresh)
+        refresh()
+        dialog.show_all()
+        try:
+            if dialog.run() == G.ResponseType.OK and editable:
+                return edits
+        finally:
+            dialog.destroy()
+
+    def review_operations(self, *args):
+        event = threading.Event()
+        answer = []
+
+        def show():
+            try:
+                if not self.aborted:
+                    answer.append(self.operation_dialog(*args))
+            except Exception as exc:
+                answer.append(exc)
+            finally:
+                event.set()
+
+        GLib.idle_add(show)
+        event.wait()
+        if answer and isinstance(answer[0], Exception):
+            raise answer[0]
+        return answer[0] if answer else None
+
     def review(self, report):
         event = threading.Event()
         answer = []
@@ -1434,6 +1651,7 @@ class Library(G.Window):
             self.message("保存内容を確認中")
         else:
             title = {
+                "operations": "操作の対応と寸法を確認中",
                 "recompute": "履歴編集用コピーを作成中",
                 "source": "元の F3D と参照先を保存中",
                 "receive": "設計を取得中",
@@ -1553,6 +1771,9 @@ class Library(G.Window):
                 "一覧を更新できません",
                 f"{len(done)} 件完了。再送せずライブラリを開き直してください。\n{error}",
             )
+        if not done and not failed and self.requests[0][1] == "operations":
+            self.message("変更せずに閉じました。")
+            return
         if self.aborted and not failed:
             if all(
                 op in ("receive", "fresh", "past", "refresh", "versions", "source")

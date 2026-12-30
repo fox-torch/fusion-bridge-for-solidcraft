@@ -64,13 +64,68 @@ def cover_info(f):
     return name, index
 
 
+def comparison_document(base, current):
+    """Read the baseline in the writer's schema without ignoring any feature fields."""
+    from tempfile import TemporaryDirectory
+    from pathlib import Path
+    import hashlib
+    from link import LIB
+    from solid import INSPECT, cli
+
+    old = document(base)
+    if old.get("format") == current.get("format"):
+        return old
+    if (
+        old.get("format") == "solidcraft/101"
+        and current.get("format") == "solidcraft/105"
+    ):
+        # Preserve the original 0.76 compatibility path and full field comparison.
+        old["format"] = current["format"]
+        return old
+    binary = cli()
+    stamp = binary.stat()
+    with base.open("rb") as stream:
+        key = hashlib.file_digest(stream, "sha256")
+    key.update(
+        str(
+            (str(binary), stamp.st_size, stamp.st_mtime_ns, current.get("format"))
+        ).encode()
+    )
+    folder = LIB / "comparison"
+    folder.mkdir(mode=0o700, parents=True, exist_ok=True)
+    cache = folder / (key.hexdigest() + ".json")
+    if cache.is_file():
+        try:
+            converted = read(cache)
+            if converted.get("format") == current.get("format"):
+                return converted
+        except (OSError, ValueError, AttributeError):
+            pass
+    with TemporaryDirectory(dir=folder) as tmp:
+        path = Path(tmp) / "normalized.sc"
+        run(INSPECT, base, path)
+        converted = document(path)
+        check(
+            converted["format"] == current.get("format"),
+            "現在の SolidCraft で開き直して保存してください。",
+        )
+        check(
+            [x["id"] for x in converted["features"]]
+            == [x["id"] for x in old["features"]]
+            and signature(base)[1] == signature(path)[1],
+            "保存形式の更新で加工の対応が変わりました。",
+        )
+        temp = Path(tmp) / "comparison.json"
+        write(temp, converted)
+        temp.replace(cache)
+    return converted
+
+
 def edits(f, src):
     a = audit_at(f)
     base = f / "baseline.sc"
-    old, now = document(base), document(src)
-    # 0.76 upgrades 0.72 archives on save. Check the entire normalized document below.
-    if old.get("format") == "solidcraft/101" and now.get("format") == "solidcraft/105":
-        old["format"] = now["format"]
+    now = document(src)
+    old = comparison_document(base, now)
     check(
         signature(base)[1] == signature(src)[1], "参照形状の変更には対応していません。"
     )

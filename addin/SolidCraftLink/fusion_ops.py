@@ -216,6 +216,8 @@ def dispatch(app, base, p):
         return discover(app, folder, p)
     if action == "rebuild_tree":
         return rebuild_tree(app, folder, p)
+    if action in ("operation_scan", "operation_copy"):
+        return operation_copy(app, folder, p)
     if action == "edit_part":
         return edit_part(app, folder, p)
     if action == "native_edit":
@@ -1460,11 +1462,14 @@ def read_snapshot(app, folder, p):
             dump(folder / "cloud-audit.json", source)
             return source["stats"]
         dump(folder / "original.json", source)
-        if source["history"] and not doc.documentReferences.count:
-            try:
-                dump(folder / "dimensions.json", dimensions(d))
-            except Exception as exc:
-                dump(folder / "dimensions-error.json", type(exc).__name__)
+        if source["history"]:
+            capture_operations(d, folder, aliases)
+        if p.get("operationsOnly"):
+            return dict(
+                version=f.versionId,
+                parent=f.parentFolder.id,
+                linked=doc.documentReferences.count,
+            )
         part = None
         if (
             p.get("part")
@@ -3374,6 +3379,185 @@ def verify_solids(d, expected):
         i = next((i for i, b in enumerate(bodies) if same(b)), None)
         require(i is not None, "SolidCraft と体積または外形が異なります。")
         bodies.pop(i)
+
+
+def operation_targets(d, aliases=None):
+    """Record structural entities in the same index space as the Fusion timeline."""
+    result = {}
+    paths = {}
+    for occ in d.rootComponent.allOccurrences:
+        key = occ.fullPathName
+        paths.setdefault(occ.component.id, []).append(named(key, occ, aliases or {}))
+    for i in range(history_count(d)):
+        obj = safe_attr(d.timeline.item(i), "entity")
+        typ = safe_attr(obj, "objectType", "").split("::")[-1]
+        if typ == "Occurrence":
+            path = safe_attr(obj, "fullPathName")
+            if path:
+                result[str(i)] = dict(path=named(path, obj, aliases or {}))
+        elif typ in ("Joint", "AsBuiltJoint", "RigidGroup"):
+            result[str(i)] = dict(name=safe_attr(obj, "name"))
+            if typ != "RigidGroup":
+                result[str(i)].update(
+                    a=endpoint(obj, "occurrenceTwo"), b=endpoint(obj, "occurrenceOne")
+                )
+        elif typ == "BaseFeature":
+            parent = safe_attr(obj, "parentComponent")
+            if parent:
+                result[str(i)] = dict(
+                    owners=paths.get(parent.id, []), root=parent == d.rootComponent
+                )
+        elif typ == "Sketch":
+            # The dimension's parameter name is stable within this archive.
+            dims = safe_attr(obj, "sketchDimensions")
+            if dims is not None:
+                result[str(i)] = dict(
+                    constraints=[
+                        dict(
+                            name=safe_attr(safe_attr(x, "parameter"), "name"),
+                            type=x.objectType,
+                            driven=safe_attr(x, "isDriving") is False,
+                        )
+                        for x in dims
+                    ]
+                )
+    return result
+
+
+def capture_operations(d, folder, aliases=None):
+    for filename, collect in (
+        ("dimensions", lambda: dimensions(d)),
+        ("targets", lambda: operation_targets(d, aliases)),
+    ):
+        try:
+            dump(folder / (filename + ".json"), collect())
+        except Exception as exc:
+            dump(folder / (filename + "-error.json"), type(exc).__name__)
+
+
+def operation_copy(app, folder, p):
+    """Apply expressions to a verified, unsaved local document. Never save to the hub."""
+    doc = load_archive(app, folder / "input.f3d")
+    try:
+        require(
+            not doc.documentReferences.count and not doc.isSaved,
+            "独立した F3D が必要です。",
+        )
+        d = design(doc)
+        expand(d)
+        before = audit(d)
+        if p["action"] == "operation_scan":
+            dump(folder / "original.json", before)
+            capture_operations(d, folder)
+            return before["stats"]
+
+        def load(name):
+            return json.loads((folder / name).read_text(encoding="utf8"))
+
+        require(
+            before["history"] == load("original.json")["history"],
+            "取得した加工順序が変わりました。",
+        )
+        edits = load("operation-edits.json")
+        require(edits, "変更する項目がありません。")
+        prior = {row["name"]: row for row in load("dimensions.json")}
+        current = {row["name"]: row for row in dimensions(d)}
+        params = {}
+        for name, expr in edits.items():
+            require(
+                name in prior
+                and name in current
+                and all(
+                    prior[name][k] == current[name][k]
+                    for k in ("type", "index", "name", "role", "unit", "expr")
+                ),
+                "加工と寸法が一致しません。" + name,
+            )
+            require(
+                isinstance(expr, str) and 0 < len(expr) <= 2048 and expr.isprintable(),
+                "寸法式を確認してください。",
+            )
+            param = require(
+                d.allParameters.itemByName(name), "変更する寸法が見つかりません。"
+            )
+            require(
+                safe_attr(
+                    safe_attr(safe_attr(param, "createdBy"), "timelineObject"), "index"
+                )
+                == prior[name]["index"]
+                and param.expression == prior[name]["expr"],
+                "加工の対応が変わりました。",
+            )
+            params[name] = param
+        for name, param in params.items():
+            param.expression = edits[name]
+        require(d.computeAll(), "変更した設計を再計算できません。")
+        changed = audit(d)
+        require(
+            changed["history"] == before["history"]
+            and changed["stats"] == before["stats"],
+            "加工順序、状態、配置数またはボディ数が変わりました。",
+        )
+        applied = {}
+        for name, param in params.items():
+            require(
+                math.isfinite(param.value) and param.expression != prior[name]["expr"],
+                "寸法式を変更できません。" + name,
+            )
+            applied[name] = dict(expr=param.expression, value=param.value)
+        root = d.rootComponent
+        # Never retain an embedded SC snapshot of the previous shape.
+        for old in root.attributes.itemsByGroup("SolidCraftLink"):
+            old.deleteMe()
+        bodies = list(root.bRepBodies) + [
+            b for o in root.allOccurrences for b in o.bRepBodies
+        ]
+        measured = []
+        for b in bodies:
+            require(b.isSolid, "ソリッド以外の形状が含まれます。")
+            box = b.preciseBoundingBox
+            measured.append(
+                dict(
+                    volume=b.volume * 1000,
+                    bbox={
+                        key: [v * 10 for v in pt.asArray()]
+                        for key, pt in (("min", box.minPoint), ("max", box.maxPoint))
+                    },
+                )
+            )
+        require(measured, "ボディがありません。")
+
+        def validate(reloaded):
+            expand(reloaded)
+            reopened = audit(reloaded)
+            require(
+                reopened["history"] == changed["history"]
+                and reopened["stats"] == changed["stats"],
+                "再読込後に履歴が変わりました。",
+            )
+            after = {v["name"]: v for v in dimensions(reloaded)}
+            for name, expect in applied.items():
+                row = after.get(name)
+                require(
+                    row
+                    and all(
+                        row[k] == prior[name][k]
+                        for k in ("type", "index", "unit", "role")
+                    )
+                    and row["expr"] == expect["expr"]
+                    and math.isclose(row["value"], expect["value"], abs_tol=1e-7),
+                    "再読込後に寸法の対応が変わりました。" + name,
+                )
+            verify_solids(reloaded, measured)
+            dump(folder / "after.json", reopened)
+            dump(folder / "after-dimensions.json", list(after.values()))
+            dump(folder / "after-shape.json", measured)
+            return applied
+
+        return check_result(app, doc, d, folder / "edited.f3d", validate)
+    finally:
+        if doc.isValid and not doc.isSaved and doc in list(app.documents):
+            doc.close(False)
 
 
 def edit_part(app, folder, p):

@@ -292,6 +292,7 @@ def repair(f, src, out, wrapper):
         "総ボディ数の不一致",
     )
     pos = len(mapping)
+    rigid_groups = {}
     for group in a.get("groups", []):
         members = group["members"]
         if (
@@ -307,6 +308,7 @@ def repair(f, src, out, wrapper):
             == {ids[name] for name in members},
             "剛性グループの構成が異なります。",
         )
+        rigid_groups[group["name"]] = [x["id"] for x in segment]
         pos += len(segment)
     check(pos == len(joints), "拘束数が異なります。")
     check(len(joints) >= len(mapping), "ジョイントの不足")
@@ -330,6 +332,8 @@ def repair(f, src, out, wrapper):
         missing=missing,
         groups=groups,
         placements=len(ids),
+        occurrences=ids,
+        rigidGroups=rigid_groups,
         error=error,
         features=len(result["features"]),
         wrapper=wrapper,
@@ -656,6 +660,10 @@ def fetch_cloud(version, trail, *, progress=lambda _: None, cancelled=lambda: Fa
         import_assembly(f, src, version, progress=progress, cancelled=cancelled)
     if cancelled():
         return
+    if f != source_folder and (source_folder / "original.json").exists():
+        for name in ("original.json", "dimensions.json", "targets.json"):
+            if (source_folder / name).exists() and not (f / name).exists():
+                shutil.copyfile(source_folder / name, f / name)
     progress("プレビューを取得中")
     try:
         im = preview(version, True)

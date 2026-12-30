@@ -68,6 +68,7 @@ def duplicate(
             "dutchman.json",
             "history.json",
             "dimensions.json",
+            "targets.json",
             "root.step",
             "baseline.sc",
         ):
@@ -163,7 +164,7 @@ def export(f, b, connect, progress, force_shape=False):
         raise ValueError(
             "外部参照を含むため自動出力を止めました。参照先は変更していません。"
         )
-    protected = info.get("timeline", {}).get("replayed")
+    protected = info.get("timeline", {}).get("replayed") or info.get("operationCopy")
     errors = []
     mode = None
     if not force_shape:
