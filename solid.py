@@ -160,6 +160,7 @@ def convert(folder, data):
     for obj in result:
         warnings.extend(str(s)[:180] for s in obj.get("warnings", []))
     count = sum(len(c["bodies"]) for c in result[-3]["components"])
+    data["importedBodies"] = count
     check(count > 0, "ボディが読み込めません。")
     if count != data["stats"]["bodies"]:
         warnings.append(

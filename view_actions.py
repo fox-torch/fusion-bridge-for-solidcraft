@@ -8,7 +8,7 @@ import live_sync as sync
 import cloud_sync as cloud
 import library
 from link import read, write
-from library_model import scope_for, locked, args
+from library_model import scope_for, locked, args, Cancelled
 from solid import check
 from design_history import restore
 
@@ -82,7 +82,6 @@ def transfer(job, requests, locations, local, allow):
                     continue
                 if operation == "refresh" and opts:
                     from cloud_library import mirror
-                    from library_model import Cancelled
 
                     def update(stats):
                         if job.cancelled():
@@ -107,6 +106,52 @@ def transfer(job, requests, locations, local, allow):
                     continue
                 scope = scope_for(row, locations)
                 folder = sync.ROOT / row.folder
+                if operation == "source":
+                    import source_bundle as sources
+
+                    dest = Path(opts)
+                    check(
+                        row.version
+                        and dest.is_absolute()
+                        and not dest.exists()
+                        and not dest.is_symlink(),
+                        "元データの保存先を確認してください。上書きしません。",
+                    )
+
+                    def fetch(version):
+                        session.connect(True)
+                        return sources.cloud_file(version)
+
+                    report = sources.capture(
+                        row.version,
+                        scope["id"],
+                        expected=[x[2] for x in row.refs],
+                        count=row.linked,
+                        fetch=fetch,
+                        progress=progress,
+                        cancelled=job.cancelled,
+                    )
+                    check(
+                        report["complete"],
+                        sources.describe(report)
+                        + "\n"
+                        + next(
+                            iter(report["missing"].values()),
+                            "参照先の版を特定できません。",
+                        ),
+                    )
+                    progress("書き出した ZIP と元の F3D を照合中")
+                    sources.export_bundle(report, dest, job.cancelled)
+                    completed.append(
+                        (
+                            row,
+                            str(dest)
+                            + "\n"
+                            + sources.describe(report)
+                            + "\n版対応表を含む ZIP です。Fusion の F3Z とは異なります。",
+                        )
+                    )
+                    continue
                 if operation == "workcopy":
                     from auto_export import duplicate, digest
                     from design_history import clean
@@ -191,6 +236,15 @@ def transfer(job, requests, locations, local, allow):
                     )
                     if name is None:
                         break
+                    from source_bundle import summary, capture
+
+                    if not summary(item["id"]):
+                        capture(
+                            item["id"],
+                            scope["id"],
+                            progress=progress,
+                            cancelled=job.cancelled,
+                        )
                     completed.append((row, folder / name))
                 elif operation == "fresh":
                     from assembly import fetch_cloud
@@ -293,6 +347,8 @@ def transfer(job, requests, locations, local, allow):
                     refresh[row.folder] = scope
                 else:
                     raise ValueError(operation)
+            except Cancelled:
+                break
             except ex.BranchPending as exc:
                 from dataclasses import replace
 

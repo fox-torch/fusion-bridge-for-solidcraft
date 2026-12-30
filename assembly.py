@@ -58,7 +58,7 @@ def mat(t):
     return np.vstack([np.array(t).reshape(3, 4), [0, 0, 0, 1]])
 
 
-def mesh_source(f, out, root_model=None):
+def mesh_source(f, out, root_model=None, *, precise=False):
     index = read(f / "mesh-index.json")
     audit = audit_at(f)
     model = dict(
@@ -85,6 +85,37 @@ def mesh_source(f, out, root_model=None):
     ) as z:
 
         def feature(cid, typ, name):
+            if precise and index["items"][typ]:
+                definition = index.get("precise", {}).get(typ)
+                check(definition is not None, "一部の部品で精密形状を取得できません。")
+                file = definition["file"]
+                check(
+                    re.fullmatch(r"definition-\d+\.step", file),
+                    "形状ファイル名が異なります。",
+                )
+                if file not in blobs:
+                    buf = (f / file).read_bytes()
+                    dest = "blobs/" + hashlib.sha256(buf).hexdigest() + ".step"
+                    if dest not in z.NameToInfo:
+                        z.writestr(dest, buf)
+                    blobs[file] = dest
+                model["features"].append(
+                    dict(
+                        type="import",
+                        component=cid,
+                        id=new(),
+                        name=name,
+                        file=file,
+                        step="",
+                        step_blob=blobs[file],
+                        body_names=[
+                            f"{row['name']} [{cid}.{k}]"
+                            for k, row in enumerate(index["items"][typ])
+                        ],
+                        suppressed=False,
+                    )
+                )
+                return
             meshes = []
             for k, row in enumerate(index["items"][typ]):
                 path = row["blob"]
@@ -318,7 +349,11 @@ def register(f, model):
     a = audit_at(f)
     r = read(f / "mapping.json")
     warnings = []
-    if not r["wrapper"] and not src.get("editable"):
+    if r.get("solidBodies"):
+        warnings.append(
+            "精密形状で取り込みました。元の加工履歴は SC では個別に編集できません。"
+        )
+    elif not r["wrapper"] and not src.get("editable"):
         warnings.append(
             "軽量メッシュで表示。加工用の精密形状には元の Fusion 設計を使用してください。"
         )
@@ -344,6 +379,11 @@ def register(f, model):
             mapped=len(r["mapping"]),
             featureCount=r["features"],
             groupCount=r["groups"],
+            geometryMode="solid"
+            if r.get("solidBodies")
+            else "converted"
+            if r["wrapper"]
+            else "mesh",
         ),
     )
     return f
@@ -457,9 +497,27 @@ def fetch_cloud(version, trail, *, progress=lambda _: None, cancelled=lambda: Fa
             project=f.name,
             version=version,
             part=True,
+            precise=True,
             watchReceive=True,
             on_wait=observe,
         )
+    except RuntimeError:
+        # A failed mesh conversion should not also lose an already fetched source.
+        if (f / "source-stage.json").is_file() and not cancelled():
+            from source_bundle import capture
+
+            stage = read(f / "source-stage.json")
+            if stage["version"] == version:
+                refs = read(f / "references.json")
+                capture(
+                    version,
+                    stage["parent"],
+                    expected=[r["version"] for r in refs],
+                    count=stage["linked"],
+                    progress=progress,
+                    cancelled=cancelled,
+                )
+        raise
     finally:
         if (f / "receive-close.json").is_file():
             progress("Fusion で開いた参照部品を閉じています")
@@ -480,6 +538,20 @@ def fetch_cloud(version, trail, *, progress=lambda _: None, cancelled=lambda: Fa
     write(f / "source.json", src)
     if cancelled():
         return
+    from source_bundle import capture, cloud_file
+
+    refs = read(f / "references.json") if (f / "references.json").exists() else []
+    capture(
+        version,
+        src["parent"],
+        expected=[v["version"] for v in refs],
+        count=src["linked"],
+        fetch=cloud_file,
+        progress=progress,
+        cancelled=cancelled,
+    )
+    if cancelled():
+        return
     progress("履歴とジョイントを確認中")
     a = audit_at(f)
     large = (
@@ -489,9 +561,25 @@ def fetch_cloud(version, trail, *, progress=lambda _: None, cancelled=lambda: Fa
         or any("+" in path for path in a["occ"])
     )
     progress("SolidCraft 用に設計を変換中")
+    source_folder = f
+
+    def checked_step():
+        candidate = pull(version=version)
+        result = read(candidate / "fusion.json")
+        check(
+            result.get("version") == version
+            and result.get("importedBodies") == a["stats"]["bodies"],
+            "取得した版またはボディ数が異なります。",
+        )
+        return candidate
+
     try:
         if part:
             convert(f, part)
+            check(
+                part.get("importedBodies") == a["stats"]["bodies"],
+                "非表示を含むボディを再取得します。",
+            )
             if (f / "base.f3d").is_file() and not part.get("joints"):
                 from offline_parts import editable_download
 
@@ -527,11 +615,12 @@ def fetch_cloud(version, trail, *, progress=lambda _: None, cancelled=lambda: Fa
                 f = candidate
             except (ValueError, RuntimeError, proc.SubprocessError, KeyError) as exc:
                 (candidate / "fallback.log").write_text(str(exc))
-                f = pull(version=version)
+                f = checked_step()
         elif not large:
-            f = pull(version=version)
+            f = checked_step()
     except (RuntimeError, ValueError, subprocess.SubprocessError) as exc:
-        if not a["occ"] or not (f / "source.json").is_file():
+        f = source_folder
+        if not a["stats"]["bodies"] or not (f / "source.json").is_file():
             raise
         (f / "step-fallback.log").write_text(str(exc))
         large = True
@@ -558,6 +647,41 @@ def fetch_cloud(version, trail, *, progress=lambda _: None, cancelled=lambda: Fa
     progress("設計をライブラリに保存中")
     place(f, trail)
     return f
+
+
+def verify_solids(f, out):
+    """Compare closed solids in mm³, counting every placement exactly once."""
+    from solid import measures
+    import math
+
+    index = read(f / "mesh-index.json")
+    definitions = index["precise"]
+    types = [index["root"]] + [node["type"] for node in index["nodes"]]
+    rows = [
+        body
+        for typ in types
+        if index["items"][typ]
+        for body in definitions[typ]["bodies"]
+    ]
+    actual = measures(out)
+    check(
+        rows and len(rows) == len(actual) == audit_at(f)["stats"]["bodies"],
+        "精密形状のボディ数が異なります。",
+    )
+    check(
+        all(b["solid"] for b in rows) and all(b["closed"] for b in actual),
+        "閉じていない形状を含みます。",
+    )
+    want = sorted(b["volume"] for b in rows)
+    got = sorted(b["volume_mm3"] for b in actual)
+    check(
+        all(
+            x > 0 and math.isclose(x, y, rel_tol=1e-4, abs_tol=0.001)
+            for x, y in zip(want, got)
+        ),
+        "精密形状の体積が異なります。",
+    )
+    return len(rows)
 
 
 def import_assembly(
@@ -598,15 +722,37 @@ def import_assembly(
             (f / "fallback.log").write_text(str(exc))
     if not ok:
         if not (f / "mesh-index.json").exists():
-            rpc("geometry", project=f.name, version=version)
+            rpc("geometry", project=f.name, version=version, precise=True)
         if cancelled():
             return
-        progress("SolidCraft の表示形状を作成中")
-        mesh_source(f, f / "light.sc")
-        if cancelled():
-            return
-        progress("配置とジョイントを変換中")
-        repair(f, f / "light.sc", out, False)
+        if read(f / "mesh-index.json").get("precise"):
+            progress("精密形状と配置を変換中")
+            try:
+                mesh_source(f, f / "precise.sc", precise=True)
+                mapping = repair(f, f / "precise.sc", out, False)
+                if cancelled():
+                    return
+                progress("ボディごとの体積と閉じた形状を照合中")
+                mapping["solidBodies"] = verify_solids(f, out)
+                write(f / "mapping.json", mapping)
+                ok = True
+            except (
+                ValueError,
+                KeyError,
+                OSError,
+                RuntimeError,
+                subprocess.SubprocessError,
+            ) as exc:
+                (f / "solid-fallback.log").write_text(str(exc)[:800])
+        if not ok:
+            if cancelled():
+                return
+            progress("精密形状を照合できません。軽量プレビューを作成中")
+            mesh_source(f, f / "light.sc")
+            if cancelled():
+                return
+            progress("配置とジョイントを変換中")
+            repair(f, f / "light.sc", out, False)
     if cancelled():
         return
     progress("SolidCraft 用のファイルを検証中")

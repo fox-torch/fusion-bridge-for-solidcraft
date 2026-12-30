@@ -33,7 +33,7 @@ echo "1/4　動作環境を確認しています"
 if ! "$py" -c 'import sys, numpy, gi; assert sys.version_info >= (3,11); gi.require_version("Gtk","3.0"); from gi.repository import Gtk, GdkPixbuf' 2>/dev/null; then
     fail "Python 3.11 以上が必要です。Ubuntu 24.04 で sudo apt install python3-numpy python3-gi gir1.2-gtk-3.0 を実行してください。"
 fi
-for tool in systemctl systemd-run pgrep xdg-open notify-send; do
+for tool in systemctl systemd-run pgrep xdg-open notify-send zstd; do
     command -v "$tool" >/dev/null || fail "$tool がありません。README の準備手順を確認してください。"
 done
 systemctl --user show-environment >/dev/null || fail "Ubuntu のデスクトップにログインして実行してください。"

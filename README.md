@@ -22,7 +22,7 @@ bash install.sh
 Ubuntu で依存パッケージが不足している場合は次を実行してください。Python は 3.11 以上、systemd ユーザーセッションが必要です。
 
 ```bash
-sudo apt install python3-numpy python3-gi gir1.2-gtk-3.0 curl libnotify-bin xdg-utils procps
+sudo apt install python3-numpy python3-gi gir1.2-gtk-3.0 curl libnotify-bin xdg-utils procps zstd
 bash install.sh --check
 ```
 
@@ -46,6 +46,19 @@ SOLIDCRAFT_APPIMAGE="/path/to/SolidCraft.AppImage" bash install.sh
 ![テスト用のハブと設計を使った表示例](docs/library.png)
 
 一覧の最上位で「全ハブを更新」、ハブで「ハブを更新」、各フォルダで「一覧を更新」を使えます。SolidCraft 本体のパーツライブラリを切り替える必要はありません。
+
+## 受け取りの内容を確認する
+
+右側で、元の F3D の取得状況と SolidCraft での編集範囲を確認できます。**元の F3D 一式を保存…** を押すと、指定版と参照先を ZIP に保存できます。SC に変換できない設計でも使えます。既存ファイルは上書きしません。
+
+- **原本不足**　指定した版と、参照に必要な版をすべて確認できていません。Fusion にログインし、「元の F3D 一式を保存…」で再試行してください。異なる版で代用せず、不足がある間は ZIP を作成しません。
+- **精密形状**　Fusion のボディ数、配置、閉じたソリッドかどうか、体積を照合しました。元の加工操作の順序や寸法がそのまま SC の個別編集項目になるとは限りません。
+- **軽量表示**　メッシュによる確認用です。精密な加工には使用できません。
+- **部分変換**　変換できなかった加工や拘束などを右側で確認してください。
+
+ZIP には `design.f3d`、関連する F3D（`references/`）、各版の ID と SHA-256 を記録した `versions.json` が入ります。指定された版の保管用で、全バージョンのバックアップや、Fusion に一括インポートできる F3Z ではありません。リンク先の自動再接続は保証しません。参照先のファイルや版 ID が含まれるので共有範囲に注意してください。
+
+この機能は Fusion がこの PC に取得した F3D、参照情報、ファイル内部の記録を照合します。クラウド上のすべての形式や権限に対応するものではありません。保管先は `~/.local/share/solidcraft-link/sources` です。外部参照が多い場合、初回の取得には時間とディスク容量が必要です。
 
 ## 保存先を確認する
 

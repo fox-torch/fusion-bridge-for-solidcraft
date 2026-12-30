@@ -329,6 +329,11 @@ def summary(path, f, rec, other=None):
     lines = [
         f"SC 加工 {len(features) - base}　取込形状 {base}　ジョイント {n}　外部参照 {count}"
     ]
+    if info.get("geometryMode") == "solid":
+        stats = info.get("stats", {})
+        lines.append(
+            f"受取時に精密形状 {stats.get('bodies', 0)} ボディを照合。Fusion 履歴 {stats.get('timeline', 0)} 件は原本側に保持します。"
+        )
     if any(feature.get("type") == "mesh_import" for feature in features):
         bodies = sum(
             len(item.get("meshes", []))

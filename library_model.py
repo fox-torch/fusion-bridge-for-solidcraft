@@ -10,6 +10,7 @@ import re
 import cloud_library as ui
 import live_sync as sync
 import library
+import source_bundle
 from design_history import family, clean, references
 from link import read, write, PROJECTS
 from solid import check
@@ -30,6 +31,19 @@ class Design:
     refs: list = field(default_factory=list)
     stamp: float = 0
     cached_versions: list = field(default_factory=list)
+    fidelity: str = ""
+    linked: int = 0
+
+    @property
+    def display_state(self):
+        if self.state not in ("取得済み", "形状のみ", "版未確認", "クラウド"):
+            return self.state
+        report = source_bundle.summary(self.version)
+        if report and not report.get("complete"):
+            return "原本不足"
+        if self.state == "クラウド":
+            return "原本あり" if report else self.state
+        return self.fidelity or ("SC あり" if self.state == "取得済み" else self.state)
 
     @property
     def key(self):
@@ -142,6 +156,19 @@ def catalogue():
             state = "版未確認"
         else:
             state = "送信済み" if link.get("sha") else "取得済み"
+        mode = info.get("geometryMode")
+        if mode == "mesh" or any(
+            "軽量メッシュ" in str(w) for w in info.get("warnings", [])
+        ):
+            fidelity = "軽量表示"
+        elif mode == "solid":
+            fidelity = "精密形状"
+        elif info.get("localBaseOnly"):
+            fidelity = "形状のみ"
+        elif info.get("warnings") or info.get("offlinePart"):
+            fidelity = "部分変換"
+        else:
+            fidelity = ""
         result.append(
             Design(
                 folder,
@@ -155,6 +182,8 @@ def catalogue():
                 item,
                 refs,
                 path.stat().st_mtime,
+                fidelity=fidelity,
+                linked=int(info.get("linked") or 0) if not link.get("head") else 0,
             )
         )
     paths = {d.path for d in result}

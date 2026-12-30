@@ -1422,13 +1422,25 @@ def read_snapshot(app, folder, p):
     # Fusion may surface read-only children even for a hidden open. Only
     # track documents created synchronously by our own open operation.
     children = []
-    if p.get("part") and os.getenv("SOLIDCRAFT_LINK_SESSION"):
+    if (p.get("part") or p.get("sourceOnly")) and os.getenv("SOLIDCRAFT_LINK_SESSION"):
         children = [x for x in app.documents if x not in prior and x != doc]
     try:
         require(
             not doc.isModified and doc.dataFile.versionId == p["version"],
             "未保存の変更または版の相違があります。",
         )
+        if p.get("sourceOnly"):
+            refs = [
+                ref.dataFile.versionId
+                for ref in doc.documentReferences
+                if safe_attr(ref, "dataFile")
+            ]
+            return dict(
+                version=f.versionId,
+                parent=f.parentFolder.id,
+                refs=refs,
+                linked=doc.documentReferences.count,
+            )
         receive_checkpoint(folder, p, "配置とジョイントを確認中")
         d = design(doc)
         aliases = separate_names(d.rootComponent) if p.get("part") else {}
@@ -1453,7 +1465,6 @@ def read_snapshot(app, folder, p):
         elif not doc.documentReferences.count:
             export(d, folder / "base.f3d", True)
         if p.get("part") and doc.documentReferences.count:
-            geometry_index(app, folder, p, opened=doc)
             dump(
                 folder / "references.json",
                 [
@@ -1462,6 +1473,16 @@ def read_snapshot(app, folder, p):
                     if safe_attr(r, "dataFile")
                 ],
             )
+            if p.get("precise"):
+                dump(
+                    folder / "source-stage.json",
+                    dict(
+                        version=f.versionId,
+                        linked=doc.documentReferences.count,
+                        parent=f.parentFolder.id,
+                    ),
+                )
+            geometry_index(app, folder, p, opened=doc)
         return dict(
             part=part,
             name=f.name,
@@ -1532,6 +1553,28 @@ def component_mesh(c, sub, full):
     return rows
 
 
+def export_definition(app, d, c, dest):
+    """Export in definition coordinates, never insert into or edit the source."""
+    if not c.occurrences.count and all(body.isVisible for body in c.bRepBodies):
+        export(d, dest, component=None if c == d.rootComponent else c)
+        return
+    # A normal STEP export may omit hidden bodies or duplicate child bodies.
+    # Work only in a disposable document, never toggle source visibility.
+    mgr = F.TemporaryBRepManager.get()
+    copies = [mgr.copy(b) for b in c.bRepBodies]
+    temp, target = blank(app)
+    try:
+        for n, copy in enumerate(copies):
+            body = require(
+                target.rootComponent.bRepBodies.add(copy), "ボディを複製できません。"
+            )
+            body.name = f"Body_{n + 1}"
+            body.isLightBulbOn = True
+        export(target, dest)
+    finally:
+        temp.close(False)
+
+
 def geometry_index(app, folder, p, opened=None):
 
     prior = list(app.documents)
@@ -1589,6 +1632,9 @@ def geometry_index(app, folder, p, opened=None):
             else {}
         )
 
+        precise = {}
+        skipped = {}
+
         def visit(c, key, raw=""):
             if len(nodes) % 32 == 0:
                 receive_checkpoint(
@@ -1598,6 +1644,30 @@ def geometry_index(app, folder, p, opened=None):
                 rows = []
                 items[c.id] = rows
                 rows.extend(component_mesh(c, sub, p.get("full")))
+                if p.get("precise") and rows:
+                    receive_checkpoint(
+                        folder, p, f"精密形状を取得中（部品定義 {len(items)} 件）"
+                    )
+                    try:
+                        path = folder / f"definition-{len(items)}.step"
+                        export_definition(app, d, c, path)
+                        precise[c.id] = dict(
+                            file=path.name,
+                            bodies=[
+                                dict(
+                                    volume=b.getPhysicalProperties(
+                                        F.CalculationAccuracy.VeryHighCalculationAccuracy
+                                    ).volume
+                                    * 1000
+                                    if b.isSolid
+                                    else 0,
+                                    solid=b.isSolid,
+                                )
+                                for b in c.bRepBodies
+                            ],
+                        )
+                    except Exception as exc:
+                        skipped[c.id] = str(exc)[:200]
             for o in c.occurrences:
                 original = (raw + "+" if raw else "") + o.name
                 path = (
@@ -1632,7 +1702,12 @@ def geometry_index(app, folder, p, opened=None):
                 visit(o.component, path, original)
 
         visit(root, "")
-        dump(folder / "mesh-index.json", dict(root=root.id, items=items, nodes=nodes))
+        dump(
+            folder / "mesh-index.json",
+            dict(
+                root=root.id, items=items, nodes=nodes, precise=precise, skipped=skipped
+            ),
+        )
         if not (folder / "original.json").exists():
             dump(folder / "original.json", audit(d))
         return dict(parts=len(nodes), definitions=len(items))

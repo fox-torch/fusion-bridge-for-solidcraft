@@ -78,6 +78,13 @@ with (
     w.visit_folder("テストハブ/プロジェクト/部品")
     assert w.rows[0].revision == 2 and len(w.store) == 1
     assert len(model.catalogue()[0]) == 1
+    assert w.source.get_visible()
+    with patch.object(ribbon.G.FileChooserNative, "new") as chooser:
+        chooser.return_value.run.return_value = ribbon.G.ResponseType.CANCEL
+        w.source.clicked()
+        chooser.assert_called_once()
+        assert not w.busy
+        connect.assert_called_once()
     assert w.refresh.get_label() == "一覧を更新"
     w.visit_folder("テストハブ")
     assert w.refresh.get_label() == "ハブを更新"

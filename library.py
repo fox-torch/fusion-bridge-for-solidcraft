@@ -120,6 +120,8 @@ def place(f, trail):
     name = safe(info["name"]) + (
         " v" + str(info["revision"]) if "revision" in info else ""
     )
+    if info.get("geometryMode") == "solid" and (folder / (name + ".sc")).exists():
+        name += "（精密形状）"
     dest = unique_copy(f / "model.sc", folder / (name + ".sc"))
     write(f / "library.json", dict(path=str(dest), trail=trail))
     image = f / "preview.png"

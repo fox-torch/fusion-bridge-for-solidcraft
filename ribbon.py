@@ -16,6 +16,7 @@ import cloud_library as ui
 import folder_exchange as ex
 import live_sync as sync
 import library
+import source_bundle
 from sync_page import thumbnail_path
 
 
@@ -256,6 +257,10 @@ class Library(G.Window):
         note_scroll.set_vexpand(True)
         note_scroll.set_min_content_height(90)
         note_scroll.add(textview)
+        self.source = button("元の F3D 一式を保存…", self.save_source)
+        self.source.set_tooltip_text(
+            "編集前の指定版と参照先の F3D を版対応表付き ZIP に保存します。"
+        )
         self.versions = button("クラウドの履歴", self.get_versions)
         self.recover = button("別ファイルに復元", self.recover_file)
         self.measure = button("形状比較", self.compare_solids)
@@ -273,6 +278,7 @@ class Library(G.Window):
             self.ref,
             self.editions,
             note_scroll,
+            self.source,
             actions,
         )
         foot = box()
@@ -403,6 +409,9 @@ class Library(G.Window):
     def color(self, col, cell, store, it, data=None):
         color = {
             "競合": "#e36d58",
+            "原本不足": "#e36d58",
+            "軽量表示": "#cf962c",
+            "部分変換": "#cf962c",
             "照合待ち": "#cf962c",
             "要確認": "#e36d58",
             "更新あり": "#419ae5",
@@ -602,7 +611,7 @@ class Library(G.Window):
                     self.image(r, 46),
                     (name + "\n" + r.folder if recursive else name),
                     r.badge,
-                    r.state,
+                    r.display_state,
                 ]
             )
             if r.key == prefer:
@@ -638,6 +647,9 @@ class Library(G.Window):
         self.row = r = rows[0] if rows else None
         if r:
             self.require_choice = False
+        self.source.set_visible(
+            bool(len(rows) == 1 and r.version and r.folder in self.locations)
+        )
         self.fresh.set_visible(
             bool(
                 len(rows) == 1
@@ -851,7 +863,14 @@ class Library(G.Window):
             "過去の版を取得" if i >= len(self.history) else "別ファイルに復元"
         )
         try:
-            lines = [row.state + "   " + row.badge]
+            lines = [row.display_state + "   " + row.badge]
+            if row.version:
+                report = source_bundle.summary(row.version)
+                lines.append(source_bundle.describe(report))
+                if report and not report.get("complete"):
+                    lines.append("「元の F3D 一式を保存」で不足分を再取得できます。")
+            if row.fidelity and row.display_state != row.fidelity:
+                lines.append("SolidCraft　" + row.fidelity)
             pending = row.rec.get("cloud", {}).get("pending")
             if pending:
                 revision = pending.get("target", {}).get("revision", 0) + 1
@@ -1155,6 +1174,42 @@ class Library(G.Window):
         if self.refresh_row:
             self.run_requests([(self.refresh_row, "refresh", self.refresh_scope)])
 
+    def save_source(self):
+        row = self.row
+        if self.busy or not row or not row.version:
+            return
+        chooser = G.FileChooserNative.new(
+            "元の F3D 一式を保存", self, G.FileChooserAction.SAVE, "保存", "キャンセル"
+        )
+        chooser.set_current_name(
+            library.safe(row.name) + f" v{row.revision} - Fusion.zip"
+        )
+        chooser.set_current_folder(str(Path.home() / "Downloads"))
+        accepted = chooser.run() == G.ResponseType.ACCEPT
+        dest = chooser.get_filename()
+        chooser.destroy()
+        if not accepted or not dest:
+            return
+        path = Path(dest if dest.lower().endswith(".zip") else dest + ".zip")
+        if path.exists() or path.is_symlink():
+            self.alert(
+                "同名のファイルがあります",
+                "上書きしません。別の名前を指定してください。",
+            )
+            return
+        allow = self.launch.get_active()
+        if not source_bundle.summary(row.version).get("complete") and not (
+            allow or ui.fusion_running()
+        ):
+            allow = self.alert(
+                "不足する版の取得を許可しますか？",
+                "手元にない版のために今回だけ Fusion を起動します。キャンセルすると保存を中止します。",
+                True,
+            )
+            if not allow:
+                return
+        self.run_requests([(row, "source", str(path))], allow=allow)
+
     def get_versions(self):
         self.run_requests([(self.row, "versions", None)])
 
@@ -1365,6 +1420,7 @@ class Library(G.Window):
             self.message("保存内容を確認中")
         else:
             title = {
+                "source": "元の F3D と参照先を保存中",
                 "receive": "設計を取得中",
                 "fresh": "Fusion から再取得中",
                 "workcopy": "作業コピーを取得中",
@@ -1376,7 +1432,7 @@ class Library(G.Window):
             }[op]
             hint = (
                 (
-                    "完了後に SolidCraft で開きます"
+                    "変換に制限がある場合は詳細を表示します"
                     if len(requests) == 1
                     else "取得した設計はライブラリに残ります"
                 )
@@ -1484,7 +1540,7 @@ class Library(G.Window):
             )
         if self.aborted and not failed:
             if all(
-                op in ("receive", "fresh", "past", "refresh", "versions")
+                op in ("receive", "fresh", "past", "refresh", "versions", "source")
                 for _, op, _ in self.requests
             ):
                 self.interrupted = self.requests[len(done) :]
@@ -1515,6 +1571,10 @@ class Library(G.Window):
                 self.message(f"{len(done)} 件完了")
             return
         if len(done) == 1 and isinstance(done[0][1], str):
+            if self.requests[0][1] == "source":
+                self.message("元の F3D 一式を保存しました。")
+                self.alert("元の F3D 一式を保存しました", done[0][1])
+                return
             self.alert("形状比較", done[0][1])
         if failed:
             if len(failed) == 1 and failed[0][0][1] == "save":
@@ -1551,6 +1611,21 @@ class Library(G.Window):
             )
             if not batch and len(done) == 1 and isinstance(done[0][1], Path):
                 dest = done[0][1]
+                target = next((r for r in self.rows if r.path == dest), None)
+                if (
+                    target
+                    and target.display_state
+                    in ("原本不足", "軽量表示", "部分変換", "精密形状", "形状のみ")
+                    and self.requests[0][1] in ("receive", "fresh", "past")
+                ):
+                    self.visit_folder(target.folder, target=target)
+                    self.message(
+                        dest.name
+                        + "　"
+                        + target.display_state
+                        + "。変換内容を確認して「開く」を押してください。"
+                    )
+                    return
                 self.prefs = model.remember(str(dest))
                 self.message(dest.name + " を開きます")
                 try:
