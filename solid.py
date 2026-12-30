@@ -52,16 +52,54 @@ def cli():
     )
 
 
-def run(commands, src=None, dst=None):
+def cli_process(args, *, timeout, payload=None, on_wait=None):
+    """Monitor only the CLI instance we own. The interactive editor stays open."""
+    if on_wait is None:
+        return subprocess.run(
+            args, input=payload, capture_output=True, text=True, timeout=timeout
+        )
+    import time
+    import signal
+
+    end = time.monotonic() + timeout
+    with subprocess.Popen(
+        args,
+        stdin=subprocess.PIPE if payload is not None else subprocess.DEVNULL,
+        stdout=subprocess.PIPE,
+        stderr=subprocess.PIPE,
+        text=True,
+        start_new_session=True,
+    ) as child:
+        try:
+            while True:
+                try:
+                    stdout, stderr = child.communicate(input=payload, timeout=0.4)
+                    return subprocess.CompletedProcess(
+                        args, child.returncode, stdout, stderr
+                    )
+                except subprocess.TimeoutExpired:
+                    payload = None
+                    on_wait()
+                    if time.monotonic() >= end:
+                        raise
+        except BaseException:
+            if child.poll() is None:
+                try:
+                    os.killpg(child.pid, signal.SIGKILL)
+                except ProcessLookupError:
+                    pass
+            child.communicate()
+            raise
+
+
+def run(commands, src=None, dst=None, *, on_wait=None):
     cmd = [cli(), "run", "-", "--quiet", "--results"]
     if src:
         cmd.extend(["--in", src])
     if dst:
         cmd.extend(["--save", dst])
     data = dict(commands=[dict(command=c, params=p) for c, p in commands])
-    proc = subprocess.run(
-        cmd, input=json.dumps(data), text=True, capture_output=True, timeout=900
-    )
+    proc = cli_process(cmd, payload=json.dumps(data), timeout=900, on_wait=on_wait)
     if proc.returncode:
         raise RuntimeError((proc.stderr + " " + proc.stdout[-650:]).strip()[-1250:])
     result = json.loads(proc.stdout)
@@ -575,6 +613,56 @@ def history_spec(build, src, model):
         )
     ]
     check(features, "有効な加工がありません。")
+    if features[0]["type"] == "import" and not features[0].get("suppressed"):
+        base = features[0]
+        blob = base.get("step_blob", "")
+        names = base.get("body_names", [])
+        check(
+            len(features) > 1
+            and len(names) == 1
+            and not base.get("component")
+            and not d.get("occurrences")
+            and re.fullmatch(r"blobs/[0-9a-f]{64}\.step", blob)
+            and not base.get("components"),
+            "単一の基準ソリッドを確認できません。",
+        )
+        import hashlib
+
+        with zipfile.ZipFile(src) as z:
+            raw = z.read(blob)
+        check(
+            blob == "blobs/" + hashlib.sha256(raw).hexdigest() + ".step",
+            "基準ソリッドが一致しません。",
+        )
+        (build / "seed.step").write_bytes(raw)
+        model["seed"] = names[0]
+        features = features[1:]
+        # SC stores extrusion of a face as an auto-projected sketch and its
+        # only linked region. Fusion accepts the actual planar face directly.
+        for sketch, extrude in zip(features, features[1:]):
+            if not (
+                sketch["type"] == "sketch"
+                and extrude["type"] == "extrude"
+                and extrude.get("sketch") == sketch["id"]
+                and extrude.get("profiles", {}).get("type") == "linked_faces"
+            ):
+                continue
+            plane = sketch["plane"]
+            links = sketch["sketch"].get("links", [])
+            regions = extrude["profiles"].get("links", [])
+            check(
+                plane.get("type") == "face"
+                and plane.get("at")
+                and len(links) == len(regions) == 1
+                and links[0].get("auto_face")
+                and not sketch["sketch"].get("constraints")
+                and all(
+                    c.get("link") == regions[0] for c in sketch["sketch"]["curves"]
+                ),
+                "押し出し元の投影面を確認してください。",
+            )
+            sketch["importFace"] = plane["at"]
+            extrude["importProfile"] = True
     prepare_features(features, d)
     occs = {o["id"]: o for o in d.get("occurrences", [])}
     for part in model["parts"]:
@@ -593,16 +681,15 @@ def history_spec(build, src, model):
     write(build / "model.json", model)
 
 
-def measures(src):
-    p = subprocess.run(
-        [cli(), "eval", src], capture_output=True, text=True, check=True, timeout=600
-    )
+def measures(src, *, on_wait=None):
+    p = cli_process([cli(), "eval", src], timeout=600, on_wait=on_wait)
+    p.check_returncode()
     return json.loads(p.stdout)["bodies"]
 
 
-def same_solids(first, second):
-    remaining = measures(second)
-    for a in measures(first):
+def same_solids(first, second, *, on_wait=None):
+    remaining = measures(second, on_wait=on_wait)
+    for a in measures(first, on_wait=on_wait):
 
         def match(b):
             return (

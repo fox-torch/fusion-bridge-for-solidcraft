@@ -165,6 +165,7 @@ def export(f, b, connect, progress, force_shape=False):
             "外部参照を含むため自動出力を止めました。参照先は変更していません。"
         )
     protected = info.get("timeline", {}).get("replayed") or info.get("operationCopy")
+    frame_history = info.get("operationFrame", {}).get("replayed", False)
     errors = []
     mode = None
     if not force_shape:
@@ -194,6 +195,11 @@ def export(f, b, connect, progress, force_shape=False):
                 history_spec(b, src, prepare_rebuild(b, src, False))
                 mode = "history"
             except (ValueError, KeyError, RuntimeError, TypeError, IndexError) as exc:
+                if frame_history:
+                    raise ValueError(
+                        "切り出した操作を履歴として再構成できないため送信を止めました。"
+                        + str(exc)
+                    ) from exc
                 errors.append(str(exc))
     if mode:
         progress("元の履歴に反映中" if mode != "history" else "履歴を再構築中")
@@ -204,6 +210,7 @@ def export(f, b, connect, progress, force_shape=False):
         except (ValueError, RuntimeError) as exc:
             if (
                 protected
+                or frame_history
                 or mode not in ("edit_part", "history")
                 or "応答" in str(exc)
                 or "処理中" in str(exc)

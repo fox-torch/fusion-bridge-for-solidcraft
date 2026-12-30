@@ -166,6 +166,163 @@ class Operations(TestCase):
         )
         self.assertFalse(data["operations"][3]["features"])
 
+    def test_mesh_owner_is_a_link_but_not_a_native_feature(self):
+        from operation_frames import candidates, current
+
+        base = ["base", "BaseFeature", False, 0]
+        targets = {"0": dict(owners=["A"]), "1": dict(owners=["A"])}
+        model = dict(
+            features=[dict(id=7, component=3, type="mesh_import")],
+            occurrences=[dict(id=4, component=3)],
+        )
+        mapping = dict(occurrences={"A": 4})
+
+        def index(rows):
+            return operation_map(dict(history=rows), [], targets, model, {}, mapping)
+
+        data = index([base])
+        first = data["operations"][0]
+        self.assertTrue(current(first))
+        self.assertEqual(first["links"], ["メッシュ #7"])
+        self.assertFalse(first["features"])
+        self.assertEqual(candidates(data), [0])
+        self.assertFalse(any(map(current, index([base, base])["operations"])))
+        model["features"].append(dict(id=9, component=3, type="import"))
+        self.assertFalse(current(index([base])["operations"][0]))
+
+    def test_same_path_distinct_lifetimes(self):
+        from operation_frames import bind, candidates
+
+        ops = operation_map(
+            dict(history=[["a", "Occurrence", False, 0]] * 5), [], {}, {}, {}, {}
+        )
+        positions = [1, 0, 0, 3, 0, 1, 0, 4, 0, 0, 1, 5]
+
+        def event(component, create):
+            return dict(
+                type="Occurrence",
+                changes=[
+                    dict(
+                        path="same",
+                        component=component,
+                        before=None if create else positions,
+                        after=positions if create else None,
+                    )
+                ],
+            )
+
+        rows = bind(
+            ops,
+            {
+                "0": event("old", True),
+                "1": event("old", False),
+                "2": event("new", True),
+                "3": event("other", False),
+                "4": dict(type="Sketch", curves=4, points=4),
+            },
+        )["operations"]
+        self.assertEqual(rows[0]["frame"]["pair"], 1)
+        self.assertEqual(rows[1]["frame"]["pair"], 0)
+        self.assertNotIn("pair", rows[2]["frame"])
+        self.assertNotIn("pair", rows[3]["frame"])
+        self.assertEqual(candidates(ops), [4])
+
+    def test_translation_rotation_and_operand_checks(self):
+        from operation_frames import move_args, can_replay, bind
+        import math
+
+        matrix = [0, -1, 0, 2, 1, 0, 0, -3, 0, 0, 1, 1, 0, 0, 0, 1]
+        args = move_args(matrix)
+        self.assertEqual(args["translate"], [20, -30, 10])
+        self.assertAlmostEqual(
+            float(args["angle"].split()[0]) * args["axis"][2], math.pi / 2
+        )
+        matrix[0] = 2
+        with self.assertRaises((ValueError, RuntimeError)):
+            move_args(matrix)
+        move = dict(
+            type="MoveFeature",
+            component="a",
+            bodies=["Body"],
+            transform=matrix,
+            inputs=[["adsk::fusion::BRepBody", "Body"]],
+            steps=[dict(slot=k, bodies=["Body"]) for k in (0, 1)],
+        )
+        self.assertTrue(can_replay(move))
+        self.assertFalse(
+            can_replay(dict(move, inputs=[["adsk::fusion::BRepFace", "Body"]]))
+        )
+        data = operation_map(
+            dict(history=[["move", "MoveFeature", False, 0]] * 3), [], {}, {}, {}, {}
+        )
+        ops = bind(data, {"0": move, "1": move, "2": dict(move, component="b")})[
+            "operations"
+        ]
+        self.assertEqual(ops[1]["frame"]["start"], 0)
+        self.assertNotIn("start", ops[2]["frame"])
+
+    def test_asset_integrity_and_source_isolation(self):
+        import tempfile
+        from pathlib import Path
+        from unittest.mock import patch
+        import operation_frames as frames
+
+        with (
+            tempfile.TemporaryDirectory() as name,
+            patch.object(frames, "LIB", Path(name)),
+        ):
+            stage = Path(name) / "scan"
+            stage.mkdir()
+            path = stage / "frames.json"
+            path.write_text("{}")
+            (stage / "unrelated.step").write_text("secret")
+            ref = frames.store_assets(stage)
+            self.assertEqual(ref, frames.store_assets(stage))
+            self.assertEqual(list(ref["files"]), ["frames.json"])
+            data = dict(assets=ref)
+            copy = frames.asset(data, path.name)
+            self.assertNotEqual(copy, path)
+            copy.write_text("[]")
+            self.assertEqual(path.read_text(), "{}")
+            with self.assertRaises((RuntimeError, ValueError)):
+                frames.asset(data, path.name)
+            with self.assertRaises((RuntimeError, ValueError)):
+                frames.asset(data, "../frames.json")
+
+    def test_interrupt_private_process_and_retry(self):
+        import sys
+        from solid import cli_process
+
+        def stop():
+            raise InterruptedError
+
+        with self.assertRaises(InterruptedError):
+            cli_process(
+                [sys.executable, "-c", "import time;time.sleep(5)"],
+                timeout=8,
+                on_wait=stop,
+            )
+        result = cli_process(
+            [sys.executable, "-c", "print(input())"],
+            payload="done",
+            timeout=3,
+            on_wait=lambda: None,
+        )
+        self.assertEqual(result.stdout, "done\n")
+
+    def test_ambiguous_snapshot_and_unmapped_history(self):
+        from operation_frames import describe
+
+        self.assertIn(
+            "同名 2 件を除外",
+            describe(
+                dict(type="Snapshot", positions=[["a", "one", []], ["a", "two", []]])
+            ),
+        )
+        self.assertIsNone(describe(dict(type="Snapshot", positions=[])))
+        self.assertIsNone(describe(dict(type="Joint", a="one", b="")))
+        self.assertIsNone(describe(dict(type="MoveFeature", error="failed")))
+
 
 if __name__ == "__main__":
     main()

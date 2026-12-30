@@ -1376,19 +1376,30 @@ class Library(G.Window):
         area.set_spacing(10)
         area.set_border_width(15)
         ops = data["operations"]
-        linked = sum(
-            bool(
-                x["features"]
-                or x["links"]
-                or any(d.get("scParam") for d in x["dimensions"])
+        from operation_frames import current
+
+        linked = sum(map(current, ops))
+        past = sum(bool(x.get("frame")) and not current(x) for x in ops)
+        copies = {str(x["index"] + 1) for x in ops if x.get("frame", {}).get("copy")}
+        pending = {
+            str(x["index"] + 1) for x in ops if not current(x) and not x.get("frame")
+        }
+        if data.get("canInspect"):
+            scan = dialog.add_button("過去の操作も照合", 1001)
+            scan.set_tooltip_text(
+                "未保存の複製で、削除前の部品とメッシュの元形状を照合します。大きい設計では数分かかります。"
             )
-            for x in ops
-        )
+        branch = dialog.add_button("操作を SC に切り出す", 1002) if copies else None
+        if branch:
+            branch.set_sensitive(False)
+            branch.set_tooltip_text(
+                "該当する部品・配置・スケッチだけを別の SC に作成します。元の設計には反映されません。"
+            )
         total = sum(len(x["dimensions"]) for x in ops)
         area.add(label(title, "heading"))
         area.add(
             label(
-                f"受取時の操作 {len(ops)} 件　SC と対応 {linked} 件　F3D 寸法 {total} 件　対応未確認の寸法 {len(data['unassigned'])} 件"
+                f"操作 {len(ops)} 件　現在の SC に対応 {linked} 件　過去の状態を確認 {past} 件　未照合 {len(ops) - linked - past} 件　寸法 {total} 件（ほか未確認 {len(data['unassigned'])} 件）"
             )
         )
         if data.get("localFields"):
@@ -1402,13 +1413,37 @@ class Library(G.Window):
         area.add(label(note, "small"))
         search = G.SearchEntry()
         search.set_placeholder_text("操作名・種類・寸法名・対応先で検索")
-        area.add(search)
+        bar = box()
+        search.set_hexpand(True)
+        filters = G.ComboBoxText()
+        for item in (
+            "すべての操作",
+            f"切り出せる操作（{len(copies)}）",
+            "編集できる寸法",
+            f"未照合（{len(pending)}）",
+        ):
+            filters.append_text(item)
+        filters.set_active(0)
+        pack(bar, search, filters)
+        area.add(bar)
+        if copies:
+            area.add(
+                label(
+                    "切り出しは独立した SC を作ります。元の設計に変更は戻りません。位置記録は受取時の形状に適用し、拘束は外します。",
+                    "small",
+                )
+            )
         store = G.ListStore(str, str, str, str, str, str, bool, str)
         rows = []
         for op in ops:
             links = op["links"] + ["加工 #" + str(v) for v in op["features"]]
             for dim in op["dimensions"] or [{}]:
                 state = " / ".join(links) or "F3D のみ"
+                if op.get("frame"):
+                    frame = op["frame"]
+                    state = " / ".join(
+                        links + [frame.get("copy", "操作時点") + "　" + frame["label"]]
+                    )
                 if dim.get("paths"):
                     state = " / ".join(
                         "#" + str(x["feature"]) + " " + ".".join(map(str, x["path"]))
@@ -1503,6 +1538,13 @@ class Library(G.Window):
         def select(*_):
             current[0] = None
             _, it = selection.get_selected()
+            if branch:
+                number = store[it][0] if it is not None else ""
+                frame = (
+                    ops[int(number) - 1].get("frame", {}) if number.isdigit() else {}
+                )
+                branch.set_label(frame.get("copy", "操作") + "を SC に切り出す")
+                branch.set_sensitive(bool(frame.get("copy")) and not edits)
             enabled = it is not None and store[it][6]
             tag.set_text(store[it][4] if enabled else "参照専用")
             entry.set_sensitive(enabled)
@@ -1520,6 +1562,11 @@ class Library(G.Window):
                 edits.pop(key, None)
             else:
                 edits[key] = value
+            if branch:
+                branch.set_sensitive(False)
+            inspect = dialog.get_widget_for_response(1001)
+            if inspect:
+                inspect.set_sensitive(not edits)
             action.set_sensitive(bool(edits) and all(edits.values()))
             action.set_label(f"変更したコピーを作成（{len(edits)} 件）")
 
@@ -1527,17 +1574,32 @@ class Library(G.Window):
             current[0] = None
             store.clear()
             query = search.get_text().casefold().split()
+            selected = filters.get_active()
             for r in rows:
+                if (
+                    (selected == 1 and r[0] not in copies)
+                    or (selected == 2 and not r[6])
+                    or (selected == 3 and r[0] not in pending)
+                ):
+                    continue
                 if all(q in " ".join(r[:6] + [r[7]]).casefold() for q in query):
                     store.append(r[:7] + [edits.get(r[4], r[7])])
 
         entry.connect("changed", changed)
         selection.connect("changed", select)
         search.connect("search-changed", refresh)
+        filters.connect("changed", refresh)
         refresh()
         dialog.show_all()
         try:
-            if dialog.run() == G.ResponseType.OK and editable:
+            response = dialog.run()
+            if response == 1001 and not edits:
+                return "inspect"
+            if response == 1002 and not edits:
+                _, it = selection.get_selected()
+                if it is not None:
+                    return (int(store[it][0]) - 1,)
+            if response == G.ResponseType.OK and editable:
                 return edits
         finally:
             dialog.destroy()

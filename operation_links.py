@@ -127,7 +127,7 @@ def operation_map(audit, dimensions, targets, model, graph, mapping):
     # A BaseFeature is a precise imported body, not an editable SC operation.
     imports = defaultdict(list)
     for fid, x in by_id.items():
-        if x["type"] == "import" and not x.get("suppressed"):
+        if x["type"] in ("import", "mesh_import") and not x.get("suppressed"):
             imports[x.get("component", 0)].append(fid)
 
     def owner_keys(meta):
@@ -193,9 +193,13 @@ def operation_map(audit, dimensions, targets, model, graph, mapping):
             if ids and all(
                 base_owners[cid] == 1 and len(imports[cid]) == 1 for cid in ids
             ):
-                op["links"].extend(
-                    "取込形状 #" + str(imports[cid][0]) for cid in sorted(ids)
-                )
+                for cid in sorted(ids):
+                    ref = imports[cid][0]
+                    mesh = by_id[ref]["type"] == "mesh_import"
+                    op["links"].append(
+                        ("メッシュ #" if mesh else "取込形状 #") + str(ref)
+                    )
+                    op.setdefault("imports", []).append(dict(feature=ref, mesh=mesh))
         elif typ == "Occurrence":
             key = unique_path(meta.get("path"))
             oid = mapping.get("occurrences", {}).get(key)
@@ -457,7 +461,9 @@ def edit_copy(f, stage, edits, progress, cancelled):
     return out
 
 
-def scan_linked(f, version, hub, session, progress, cancelled):
+def scan_linked(
+    f, version, hub, session, progress, cancelled, *, inspect_stage=None, owned=None
+):
     """Inspect a pinned assembly without exporting, resolving to latest or saving it."""
     from link import BASE
     from cloud_library import fusion_running
@@ -468,10 +474,11 @@ def scan_linked(f, version, hub, session, progress, cancelled):
         info.get("linked") and version and version == info.get("version"),
         "受取時の版を確認できません。",
     )
-    owned = not fusion_running()
+    if owned is None:
+        owned = not fusion_running()
     session.connect(True)
     active = rpc("hubs", timeout=60)["active"]
-    stage = new_project()
+    stage = inspect_stage or new_project()
     switched = False
     if hub and active != hub:
         check(
@@ -481,6 +488,13 @@ def scan_linked(f, version, hub, session, progress, cancelled):
         rpc("version_hub", fromHub=active, toHub=hub, owner=owner, timeout=120)
         switched = True
     try:
+        if inspect_stage is not None:
+            from operation_frames import collect, candidates
+
+            collect(
+                stage, candidates(inventory(f, stage)), progress, cancelled, version
+            )
+            return stage
 
         def observe():
             if cancelled():
@@ -531,15 +545,37 @@ def library_map(f, scan=None):
     info = read(f / "fusion.json")
     reference = f / ("baseline.sc" if (f / "baseline.sc").is_file() else "model.sc")
     cache = LIB / "operation-index" / (f.name + ".json")
-    key = dict(version=info.get("version"), model=digest(reference), schema=2)
-    if not scan and cache.is_file():
+    key = dict(version=info.get("version"), model=digest(reference), schema=3)
+    previous = None
+    if cache.is_file():
         try:
             previous = read(cache)
-            if previous["key"] == key:
-                return previous["data"]
-        except (OSError, ValueError, KeyError):
-            pass
+            previous = previous["data"] if previous["key"] == key else None
+            if not scan and previous:
+                return previous
+        except (OSError, ValueError, KeyError, TypeError):
+            previous = None
     data = inventory(f, scan)
+    data["canPosition"] = (f / "mapping.json").is_file()
+    if scan:
+        from operation_frames import store_assets, asset, bind
+
+        if (scan / "frames.json").exists():
+            data["assets"] = store_assets(scan)
+        elif (
+            previous
+            and previous.get("assets")
+            and [(x["index"], x["type"], x["suppressed"]) for x in data["operations"]]
+            == [
+                (x["index"], x["type"], x["suppressed"]) for x in previous["operations"]
+            ]
+        ):
+            data["assets"] = previous["assets"]
+        if data.get("assets"):
+            try:
+                bind(data, read(asset(data, "frames.json")))
+            except (OSError, ValueError, KeyError, RuntimeError):
+                data.pop("assets", None)
     if scan:
         cache.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
         write(cache, dict(key=key, data=data))
@@ -549,6 +585,9 @@ def library_map(f, scan=None):
 def review_copy(f, row, scope, job, session, progress, allow):
     from cloud_library import fusion_running
 
+    from operation_frames import candidates, collect, branch
+
+    owned = not fusion_running()
     available = bool(archive(f))
     stage = None
     if available and (allow or fusion_running()):
@@ -561,20 +600,48 @@ def review_copy(f, row, scope, job, session, progress, allow):
         if job.cancelled():
             return
         progress("加工・配置・ジョイントの対応を照合中")
-        data = library_map(f, stage)
-        fields = {} if available and stage else local_fields(f, data)
-        if fields:
-            data["localFields"] = fields
-            expressions = {
-                x["name"]: x["expr"] for x in document(f / "model.sc").get("params", [])
-            }
-            for op in data["operations"]:
-                for dim in op["dimensions"]:
-                    if dim["name"] in fields:
-                        dim["expr"] = expressions[fields[dim["name"]]]
-        edits = job.review_operations(
-            row.name, data, bool(fields or (available and stage)), available
-        )
+        inspected = False
+        while True:
+            data = library_map(f, stage)
+            fields = {} if available and stage else local_fields(f, data)
+            if fields:
+                data["localFields"] = fields
+                expressions = {
+                    x["name"]: x["expr"]
+                    for x in document(f / "model.sc").get("params", [])
+                }
+                for op in data["operations"]:
+                    for dim in op["dimensions"]:
+                        if dim["name"] in fields:
+                            dim["expr"] = expressions[fields[dim["name"]]]
+            data["canInspect"] = bool(stage and not inspected and candidates(data))
+            edits = job.review_operations(
+                row.name, data, bool(fields or (available and stage)), available
+            )
+            if edits != "inspect" or job.cancelled():
+                break
+            check(data["canInspect"], "操作の再照合には Fusion の起動が必要です。")
+            if owned and not fusion_running():
+                session.active = False
+                session.connect(not available)
+            if available:
+                collect(stage, candidates(inventory(f, stage)), progress, job.cancelled)
+            else:
+                scan_linked(
+                    f,
+                    row.version,
+                    scope["hub"],
+                    session,
+                    progress,
+                    job.cancelled,
+                    inspect_stage=stage,
+                    owned=owned,
+                )
+            if job.cancelled():
+                return
+            inspected = True
+        if isinstance(edits, tuple) and not job.cancelled():
+            return branch(f, data, edits[0], progress, job.cancelled)
         if not edits or job.cancelled():
             return
         if fields:

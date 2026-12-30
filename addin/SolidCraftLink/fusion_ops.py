@@ -216,6 +216,8 @@ def dispatch(app, base, p):
         return discover(app, folder, p)
     if action == "rebuild_tree":
         return rebuild_tree(app, folder, p)
+    if action == "operation_frames":
+        return operation_frames(app, folder, p)
     if action in ("operation_scan", "operation_copy"):
         return operation_copy(app, folder, p)
     if action == "edit_part":
@@ -1016,10 +1018,36 @@ def profile_sketch(comp, f, d, sketches):
 
 def replay(comp, f, d, sketches):
     kind = f["type"]
+    if kind == "sketch" and f.get("importFace"):
+        hit = point(f["importFace"])
+        matches = []
+        for body in comp.bRepBodies:
+            for candidate in body.faces:
+                if not C.Plane.cast(candidate.geometry):
+                    continue
+                ok, uv = candidate.evaluator.getParameterAtPoint(hit)
+                if ok and candidate.evaluator.isParameterOnFace(uv):
+                    ok, pt = candidate.evaluator.getPointAtParameter(uv)
+                    if ok and pt.distanceTo(hit) < 1e-5:
+                        matches.append(candidate)
+        require(len(matches) == 1, "押し出しの基準面を特定できません。")
+        sketches[f["id"]] = matches[0]
+        return
     if kind == "sketch":
         sketches[f["id"]] = profile_sketch(comp, f, d, sketches)
         return
-    if kind in ("box", "cylinder", "extrude"):
+    if kind == "extrude" and f.get("importProfile"):
+        face = sketches[f["sketch"]]
+        extent = f["extent"]
+        require(
+            extent["direction"] == "positive" and not extent.get("taper"),
+            "押し出し方向を確認してください。",
+        )
+        op = {"join": 0, "cut": 1}[f["operation"]]
+        feat = comp.features.extrudeFeatures.addSimple(
+            face, val(extent["distance"]), op
+        )
+    elif kind in ("box", "cylinder", "extrude"):
         if kind == "extrude":
             sk = sketches[f["sketch"]]
             extent = f["extent"]
@@ -1148,6 +1176,18 @@ def replay(comp, f, d, sketches):
 
 
 def history(app, doc, d, spec, build, p):
+    if spec.get("seed"):
+        options = app.importManager.createSTEPImportOptions(str(build / "seed.step"))
+        source = require(
+            app.importManager.importToNewDocument(options),
+            "基準ボディを取り込めません。",
+        )
+        try:
+            copy_bodies(source, d.rootComponent, 1)
+        finally:
+            if source.isValid and not source.isSaved:
+                source.close(False)
+        d.rootComponent.bRepBodies.item(0).name = spec["seed"]
     d.designType = F.DesignTypes.ParametricDesignType
     r = d.rootComponent
     occs = {}
@@ -1164,6 +1204,9 @@ def history(app, doc, d, spec, build, p):
             v["name"],
         )
     for part in spec["parts"]:
+        if spec.get("seed") and part["component"] == 0:
+            comps[0] = r
+            continue
         m = C.Matrix3D.create()
         if part["transform"]:
             for a, row in enumerate(part["transform"]):
@@ -1187,7 +1230,13 @@ def history(app, doc, d, spec, build, p):
         make_joint(r, occs, j)
     require(d.computeAll(), "再計算失敗")
 
+    sequence = audit(d)["history"] if spec.get("seed") else None
+
     def validate(design):
+        if sequence is not None:
+            require(
+                audit(design)["history"] == sequence, "再読込した履歴が変わりました。"
+            )
         verify_solids(design, spec["measure"])
         return dict(bodies=len(spec["measure"]), features=len(spec["features"]))
 
@@ -2482,27 +2531,7 @@ def replay_four(app, folder, p):
     try:
         d = design(doc)
         r = d.rootComponent
-        # Fusion may resolve addByInsert to today's revision, even for a version URN.
-        pin = f.versionNumber != f.latestVersionNumber
-        occ = insert_copy(app, r, f, pin, children)
-        if pin:
-            require(
-                not doc.isSaved and occ.isReferencedComponent,
-                "版指定の挿入に失敗しました。",
-            )
-            if occ.documentReference.dataFile.versionId != job["version"]:
-                occ.documentReference.version = f.versionNumber
-            occ = r.occurrences.item(0)
-            require(
-                occ.documentReference.dataFile.versionId == job["version"],
-                "指定した版を固定できません。",
-            )
-            require(occ.breakLink(), "指定版を作業用コピーにできません。")
-            occ = r.occurrences.item(0)
-        require(
-            not doc.isSaved and not occ.isReferencedComponent,
-            "作業用コピーを作成できません。",
-        )
+        occ = pinned_component(app, doc, f, children)
         expand(d)
         comp = occ.component
         prefix = occ.fullPathName + "+"
@@ -3379,6 +3408,310 @@ def verify_solids(d, expected):
         i = next((i for i, b in enumerate(bodies) if same(b)), None)
         require(i is not None, "SolidCraft と体積または外形が異なります。")
         bodies.pop(i)
+
+
+def pinned_component(app, doc, source, children):
+    """Resolve one exact revision in a disposable design, including non-latest versions."""
+    root = design(doc).rootComponent
+    require(
+        not doc.isSaved and not root.occurrences.count, "空の作業用コピーが必要です。"
+    )
+    pin = source.versionNumber != source.latestVersionNumber
+    occ = insert_copy(app, root, source, pin, children)
+    if pin:
+        require(
+            not doc.isSaved and occ.isReferencedComponent,
+            "版指定の挿入に失敗しました。",
+        )
+        if occ.documentReference.dataFile.versionId != source.versionId:
+            occ.documentReference.version = source.versionNumber
+        occ = root.occurrences.item(0)
+        require(
+            occ.documentReference.dataFile.versionId == source.versionId,
+            "指定した版を固定できません。",
+        )
+        require(occ.breakLink(), "指定版を作業用コピーにできません。")
+        occ = root.occurrences.item(0)
+    require(
+        not doc.isSaved and not occ.isReferencedComponent,
+        "作業用コピーを作成できません。",
+    )
+    return occ
+
+
+def frame_poses(root):
+    """Don't discard duplicate paths by overwriting an earlier component."""
+    poses = {}
+    for occ in root.allOccurrences:
+        path = occ.fullPathName
+        key = (path, occ.component.id)
+        if key in poses:
+            raise ValueError("配置を識別できません。")
+        m = occ.transform2.asArray()
+        poses[key] = [
+            round(v * (10 if i % 4 == 3 else 1), 8) for i, v in enumerate(m[:12])
+        ]
+    return poses
+
+
+def frame_delta(left, right):
+    changes = []
+    for key in sorted(left.keys() | right.keys()):
+        a, b = left.get(key), right.get(key)
+        if (
+            a is not None
+            and b is not None
+            and max(abs(x - y) for x, y in zip(a, b)) < 1e-6
+        ):
+            continue
+        changes.append(dict(path=key[0], component=key[1], before=a, after=b))
+    return changes
+
+
+def frame_details(entity, root, typ):
+    data = {}
+    parent = safe_attr(entity, "parentComponent")
+    if parent:
+        data.update(
+            component=parent.id,
+            root=parent == root,
+            owners=[]
+            if parent == root
+            else [
+                o.fullPathName
+                for o in root.allOccurrences
+                if o.component.id == parent.id
+            ],
+        )
+        data["bodies"] = [b.name for b in parent.bRepBodies]
+    if typ == "Occurrence":
+        data["path"] = safe_attr(entity, "fullPathName")
+    elif typ in ("Joint", "AsBuiltJoint"):
+        data.update(
+            a=endpoint(entity, "occurrenceTwo"), b=endpoint(entity, "occurrenceOne")
+        )
+    elif typ == "Sketch":
+        data.update(curves=entity.sketchCurves.count, points=entity.sketchPoints.count)
+    elif typ == "MoveFeature":
+        definition = safe_attr(entity, "definition")
+        transform = safe_attr(definition, "transform")
+        if transform:
+            data["transform"] = list(transform.asArray())
+    return data
+
+
+def frame_geometry(app, d, root, folder, i, entity, record, prefix):
+    """Capture the operands while they are still live, before a later delete."""
+    typ = record["type"]
+    if typ == "Sketch":
+        curves = []
+        for c in entity.sketchCurves:
+            kind = c.objectType.split("::")[-1]
+            item = dict(type=kind, construction=c.isConstruction)
+            for prop in ("startSketchPoint", "endSketchPoint", "centerSketchPoint"):
+                pt = safe_attr(c, prop)
+                if pt:
+                    item[prop] = [10 * v for v in pt.geometry.asArray()]
+            if safe_attr(c, "radius") is not None:
+                item["radius"] = 10 * c.radius
+            if kind == "SketchArc":
+                ev = c.geometry.evaluator
+                ok, lo, hi = ev.getParameterExtents()
+                if ok:
+                    item["mid"] = [
+                        10 * v
+                        for v in ev.getPointAtParameter((lo + hi) / 2)[1].asArray()
+                    ]
+            curves.append(item)
+        record.update(geometry=curves, plane=list(entity.transform.asArray()))
+    if typ in ("Joint", "AsBuiltJoint"):
+        record["kind"] = motion_info(entity)[0]
+        for field in ("a", "b"):
+            record[field] = record[field].removeprefix(prefix)
+        record["ends"] = []
+        for o in root.allOccurrences:
+            if o.fullPathName in (record["a"], record["b"]):
+                record["ends"].append(
+                    dict(path=o.fullPathName, component=o.component.id, pose=matrix(o))
+                )
+                frame_step(app, d, o.component, folder, i, record, len(record["ends"]))
+    if typ == "ExtrudeFeature":
+        profile = safe_attr(entity, "profile")
+        extent = safe_attr(entity, "extentOne")
+        record.update(
+            profile=safe_attr(profile, "objectType"),
+            operation=safe_attr(entity, "operation"),
+            distance=safe_attr(safe_attr(extent, "distance"), "value"),
+            extent=safe_attr(extent, "objectType"),
+        )
+    # A feature unsupported by the native translator can still supply its
+    # exact component state at this marker. Keep it labelled as imported.
+    if typ.endswith("Feature") and record.get("bodies"):
+        parent = entity.parentComponent
+        frame_step(app, d, parent, folder, i, record, 0)
+
+
+def frame_step(app, d, c, folder, i, record, slot):
+    if not c.bRepBodies.count:
+        return
+    name = f"frame-{i}-{slot}.step"
+    export_definition(app, d, c, folder / name)
+    record.setdefault("steps", []).append(
+        dict(
+            file=name, component=c.id, slot=slot, bodies=[b.name for b in c.bRepBodies]
+        )
+    )
+
+
+def frame_input(app, d, folder, i, entity, record):
+    """Fusion exposes Move inputs and extrusion profiles only before the feature."""
+    if record["type"] == "MoveFeature":
+        inputs = entity.inputEntities
+        record["inputs"] = [[e.objectType, safe_attr(e, "name")] for e in inputs]
+    else:
+        profile = entity.profile
+        record["inputType"] = profile.objectType
+        if profile.objectType.endswith("::BRepFace"):
+            # STEP is exported in the definition frame. A proxy pick is in
+            # assembly coordinates, including every ancestor's placement.
+            face = safe_attr(profile, "nativeObject") or profile
+            record["face"] = [v * 10 for v in face.pointOnFace.asArray()]
+    frame_step(app, d, entity.parentComponent, folder, i, record, 1)
+
+
+def retired_parts(app, d, root, folder, i, record):
+    keys = {
+        (x["path"], x["component"]) for x in record["changes"] if x["after"] is None
+    }
+    seen = set()
+    for occ in root.allOccurrences:
+        c = occ.component
+        if (occ.fullPathName, c.id) in keys and c.id not in seen:
+            seen.add(c.id)
+            frame_step(app, d, c, folder, i, record, len(seen))
+
+
+def operation_frames(app, folder, p):
+    """Roll ONLY an unsaved imported copy. Never activate the original document."""
+    original = json.loads((folder / "original.json").read_text(encoding="utf8"))[
+        "history"
+    ]
+    indices = sorted(set(p["indices"]))
+    require(
+        indices and all(type(i) is int and 0 <= i < len(original) for i in indices),
+        "履歴番号が不正です。",
+    )
+    children = []
+    doc = None
+    try:
+        if p.get("version"):
+            file = require(
+                app.data.findFileById(p["version"]), "設計が見つかりません。"
+            )
+            require(file.versionId == p["version"], "バージョン不一致")
+            doc = app.documents.add(C.DocumentTypes.FusionDesignDocumentType)
+            wrapper = pinned_component(app, doc, file, children)
+            root = wrapper.component
+            prefix = wrapper.fullPathName + "+"
+            offset = 1
+        else:
+            doc = load_archive(app, folder / "input.f3d")
+            require(not doc.documentReferences.count, "独立した F3D が必要です。")
+            root = design(doc).rootComponent
+            prefix = ""
+            offset = 0
+        require(not doc.isSaved, "作業用コピーが必要です。")
+        d = design(doc)
+        expand(d)
+        timeline = d.timeline
+        require(
+            timeline.count == len(original) + offset, "コピーの操作数が一致しません。"
+        )
+        for i, row in enumerate(original):
+            item = timeline.item(i + offset)
+            require(
+                safe_attr(safe_attr(item, "entity"), "objectType", "") == row[1]
+                and safe_attr(item, "isSuppressed") == row[2],
+                f"コピーの操作 {i + 1} が一致しません。",
+            )
+        frames = {}
+        poses = None
+        last = None
+        for n, i in enumerate(indices):
+            receive_checkpoint(
+                folder, p, f"過去の操作を照合中（{n + 1} / {len(indices)}）"
+            )
+            typ = original[i][1].split("::")[-1]
+            index = i + offset
+            record = dict(type=typ)
+            try:
+                if typ in ("MoveFeature", "ExtrudeFeature"):
+                    timeline.markerPosition = index
+                    require(
+                        timeline.markerPosition == index, "操作の入力に戻れません。"
+                    )
+                    try:
+                        frame_input(
+                            app, d, folder, i, timeline.item(index).entity, record
+                        )
+                    except Exception as exc:
+                        record["inputError"] = str(exc)[:140]
+                compare = typ in ("Occurrence", "Snapshot")
+                if compare and (last != index or poses is None):
+                    timeline.markerPosition = index
+                    require(
+                        timeline.markerPosition == index, "操作の直前に戻れません。"
+                    )
+                    poses = frame_poses(root)
+                timeline.markerPosition = index + 1
+                require(
+                    timeline.markerPosition == index + 1, "操作の直後に戻れません。"
+                )
+                entity = timeline.item(index).entity
+                require(
+                    entity and entity.objectType == original[i][1],
+                    "操作の実体が一致しません。",
+                )
+                record.update(frame_details(entity, root, typ))
+                try:
+                    frame_geometry(app, d, root, folder, i, entity, record, prefix)
+                except Exception as exc:
+                    record["geometryError"] = str(exc)[:160]
+                if compare:
+                    after = frame_poses(root)
+                    record["changes"] = frame_delta(poses, after)
+                    if typ == "Snapshot":
+                        record["positions"] = [
+                            [path, cid, pose] for (path, cid), pose in after.items()
+                        ]
+                    poses = after
+                    if typ == "Occurrence" and any(
+                        x["after"] is None for x in record["changes"]
+                    ):
+                        poses = None
+                        try:
+                            timeline.markerPosition = index
+                            require(
+                                timeline.markerPosition == index, "削除前に戻れません。"
+                            )
+                            retired_parts(app, d, root, folder, i, record)
+                        except Exception as exc:
+                            record["geometryError"] = str(exc)[:140]
+                else:
+                    poses = None
+                last = index + 1
+            except Exception as exc:
+                poses = None
+                record = dict(type=typ, error=str(exc)[:180])
+            frames[str(i)] = record
+        dump(folder / "frames.json", frames)
+        return len(frames)
+    except ReceiveCancelled:
+        return 0
+    finally:
+        if doc:
+            doc.close(False)
+        close_dependencies(app, children)
 
 
 def operation_targets(d, aliases=None):
