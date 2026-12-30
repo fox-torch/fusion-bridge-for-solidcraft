@@ -1,0 +1,11 @@
+{
+  "autodeskProduct": "Fusion360",
+  "type": "addin",
+  "id": "71ae2caa-1994-458f-b045-b47420da83d3",
+  "author": "SolidCraft Link",
+  "description": {"": "Local SolidCraft bridge for Fusion designs", "jpn": "Fusion と SolidCraft のローカル連携"},
+  "version": "1.5.0",
+  "runOnStartup": true,
+  "supportedOS": "windows",
+  "editEnabled": true
+}

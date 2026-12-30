@@ -1,0 +1,89 @@
+{
+  "id": "fusion-library",
+  "name": "Fusion Cloud",
+  "version": "1.0.0",
+  "description": "Fusion Cloud のライブラリと保存先を開きます。送信には画面での確認が必要です。",
+  "capabilities": [
+    "commands@0.2",
+    "user-storage@0.1"
+  ],
+  "runtime": {
+    "module": "library.wasm",
+    "commands": [
+      "document.list"
+    ],
+    "entries": [
+      {
+        "name": "browse",
+        "effect": "edit",
+        "input_schema": {
+          "type": "object",
+          "properties": {},
+          "x-solidcraft-dialog": false,
+          "x-solidcraft-icon": "browse.svg"
+        },
+        "slots": [
+          {
+            "kind": "menu",
+            "name": "File",
+            "label": "Fusion Cloud を開く"
+          },
+          {
+            "kind": "ribbon",
+            "name": "Model",
+            "label": "Fusion Cloud"
+          }
+        ]
+      },
+      {
+        "name": "save",
+        "effect": "edit",
+        "input_schema": {
+          "type": "object",
+          "properties": {},
+          "x-solidcraft-dialog": false,
+          "x-solidcraft-icon": "save.svg"
+        },
+        "slots": [
+          {
+            "kind": "menu",
+            "name": "File",
+            "label": "保存先を選ぶ"
+          },
+          {
+            "kind": "ribbon",
+            "name": "Model",
+            "label": "保存先を選ぶ"
+          }
+        ]
+      },
+      {
+        "name": "history",
+        "effect": "edit",
+        "input_schema": {
+          "type": "object",
+          "properties": {},
+          "x-solidcraft-dialog": false,
+          "x-solidcraft-icon": "history.svg"
+        },
+        "slots": [
+          {
+            "kind": "menu",
+            "name": "File",
+            "label": "版と変更点"
+          },
+          {
+            "kind": "ribbon",
+            "name": "Assemble",
+            "label": "版と変更点"
+          }
+        ]
+      }
+    ],
+    "limits": {
+      "fuel": 10000000,
+      "memory_mib": 16,
+      "deadline_ms": 3000
+    }
+  }
+}

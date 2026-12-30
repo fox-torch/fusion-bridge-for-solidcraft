@@ -1,0 +1,4763 @@
+"""Fusion API calls. Executed on the main thread by SolidCraftLink."""
+
+import json
+import math
+import re
+
+import adsk.core as C
+import adsk.fusion as F
+
+
+def require(ok, message):
+    if not ok:
+        raise RuntimeError(message)
+    return ok
+
+
+def design(doc):
+    return require(
+        F.Design.cast(doc.products.itemByProductType("DesignProductType")),
+        "Fusion のデザインを開いてください。",
+    )
+
+
+def hub_for(app, p):
+    data = app.data
+    return require(
+        data.dataHubs.itemById(p["hub"]) if p.get("hub") else data.activeHub,
+        "ハブにアクセスできません。",
+    )
+
+
+def folder_for(app, p, hub=None):
+    hub = hub or hub_for(app, p)
+    proj = require(
+        hub.dataProjects.itemById(p["project"]), "プロジェクトにアクセスできません。"
+    )
+    root = proj.rootFolder
+    if not p.get("folder"):
+        return root
+    if p.get("parents"):
+        for item in p["parents"]:
+            root = next((f for f in root.dataFolders if f.id == item), None)
+            require(root, "フォルダが移動または削除されました。")
+        require(root.id == p["folder"], "フォルダが異なります。")
+        return root
+    return require(app.data.findFolderById(p["folder"]), "フォルダがありません。")
+
+
+def catalog(app, p):
+    # Reuse child handles only during the same read-only walk, scoped to
+    # this account, hub, project and complete path. No hub switch.
+    cache = globals().get("walk_cache", {})
+    if "folder" not in p:
+        hub = hub_for(app, p)
+        projects = []
+        for x in hub.dataProjects:
+            projects.append(dict(name=x.name, id=x.id))
+            if p.get("walk"):
+                cache[(p["walk"], p["hub"], x.id, ())] = x
+        return dict(hub=hub.name, hub_id=hub.id, projects=projects)
+    parents = tuple(p.get("parents", []))
+    key = (p.get("walk"), p["hub"], p["project"], parents)
+    item = cache.pop(key, None)
+    if item and item.isValid and (not parents or item.id == p["folder"]):
+        folder = item if parents else item.rootFolder
+    else:
+        folder = folder_for(app, p)
+    folders = []
+    for x in folder.dataFolders:
+        folders.append(dict(name=x.name, id=x.id))
+        if p.get("walk"):
+            cache[key[:3] + (parents + (x.id,),)] = x
+    return dict(
+        name=folder.name,
+        id=folder.id,
+        hub_id=p["hub"],
+        folders=folders,
+        files=[
+            dict(name=x.name, id=x.versionId, v=x.versionNumber, linked=None)
+            for x in folder.dataFiles
+            if x.fileExtension.lower() == "f3d"
+        ],
+    )
+
+
+def dispatch(app, base, p):
+    action = p["action"]
+    if action == "version_hub":
+        require(
+            app.userInterface.activeCommand in ("SelectCommand", ""),
+            "Fusion で実行中のコマンドを終了してください。",
+        )
+        return version_hub(app, base, p)
+    if action == "quit_owned":
+        import os
+
+        require(
+            p.get("owner") and p["owner"] == os.environ.get("SOLIDCRAFT_LINK_SESSION"),
+            "Link の起動した Fusion ではありません。",
+        )
+        if (
+            app.hasActiveJobs
+            or app.userInterface.activeCommand not in ("SelectCommand", "")
+            or any(d.isModified or d.isSaved for d in app.documents)
+        ):
+            return False
+        if p.get("check_only"):
+            return app.documents.count <= 1 and not any(base.glob("*.req"))
+        app.userInterface.commandDefinitions.itemById(
+            "ExitApplicationCommand"
+        ).execute()
+        return True
+    if action in (
+        "remote_list",
+        "remote_history",
+        "remote_create",
+        "remote_upload",
+        "remote_receive",
+        "remote_version",
+        "remote_version_status",
+    ):
+        require(
+            app.userInterface.activeCommand in ("SelectCommand", ""),
+            "Fusion のコマンドを完了してください。",
+        )
+        return remote_transfer(app, base, p)
+    if action == "inventory":
+        return cloud_read(app, p)
+    if action == "state":
+        if p.get("owners"):
+            return [
+                [
+                    d.isSaved,
+                    d.isVisible,
+                    d.isModified,
+                    d.dataFile.versionId if d.isSaved else None,
+                    d == app.activeDocument,
+                    d.name,
+                ]
+                for d in app.documents
+            ]
+        return dict(
+            exit=[
+                (x.id, x.name)
+                for x in app.userInterface.commandDefinitions
+                if "exit" in x.id.lower() or "quit" in x.id.lower()
+            ],
+            docs=[
+                (doc.isModified, doc.isSaved, doc.isVisible) for doc in app.documents
+            ],
+        )
+    if action == "describe":
+        f = require(app.data.findFileById(p["version"]), "設計が見つかりません。")
+        return dict(
+            v=f.versionNumber,
+            latestId=f.latestVersion.versionId,
+            latest=f.latestVersionNumber,
+            version=f.versionId,
+            linked=f.hasChildReferences,
+            children=[(x.name, x.versionNumber, x.versionId) for x in f.childReferences]
+            if f.hasChildReferences
+            else [],
+        )
+    if action == "thumbnail":
+        import time
+
+        import adsk
+
+        f = require(app.data.findFileById(p["version"]), "設計が見つかりません。")
+        future = f.thumbnail
+        end = time.monotonic() + 10
+        while (
+            future.state == C.FutureStates.ProcessingFutureState
+            and time.monotonic() < end
+        ):
+            adsk.doEvents()
+            time.sleep(0.04)
+        if future.state != C.FutureStates.FinishedFutureState or not future.dataObject:
+            return None
+        return future.dataObject.getAsBase64String()
+    if action == "hubs":
+        return dict(
+            active=app.data.activeHub.id,
+            hubs=[dict(name=h.name, id=h.id) for h in app.data.dataHubs],
+        )
+    if action == "catalog":
+        return catalog(app, p)
+    if action == "status":
+        return dict(command=app.userInterface.activeCommand, docs=app.documents.count)
+    require(
+        app.userInterface.activeCommand in ("SelectCommand", ""),
+        "Fusion で実行中のコマンドを終了してから再試行してください。",
+    )
+    require(re.fullmatch("[a-f0-9]{32}", p["project"]), "作業 ID が無効です。")
+    folder = base / "projects" / p["project"]
+    require(folder.is_dir(), "作業フォルダがありません。")
+    if action == "release_receive":
+        pending = globals().get("pending_closes", {})
+        if folder.name not in pending:
+            return True
+        try:
+            close_dependencies(app, pending[folder.name])
+        except RuntimeError as err:
+            if "InternalValidationError : session" in str(err):
+                return False
+            raise
+        del pending[folder.name]
+        return True
+    if action == "verify_received_assembly":
+        return verify_received_assembly(app, folder, p)
+    if action == "rehearse_independent":
+        return rehearse_independent(app, folder, p)
+    if action == "sample_pair":
+        return sample_pair(app, folder)
+    if action == "discover":
+        return discover(app, folder, p)
+    if action == "rebuild_tree":
+        return rebuild_tree(app, folder, p)
+    if action == "edit_part":
+        return edit_part(app, folder, p)
+    if action == "native_edit":
+        return change_native(app, folder, p)
+    if action == "geometry":
+        return geometry_index(app, folder, p)
+    if action == "inspect_copy":
+        return inspect_copy(app, folder, p)
+    if action == "resolve":
+        return resolve_occ(app, folder, p)
+    if action == "reopen_candidate":
+        return reopen_candidate(app, folder, p)
+    if action == "revise_assembly":
+        return revise_assembly(app, folder, p)
+    if action == "part_dimensions":
+        doc = load_archive(app, folder / "base.f3d")
+        try:
+            d = design(doc)
+            expand(d)
+            dump(folder / "dimensions.json", dimensions(d))
+            return stats(d)
+        finally:
+            doc.close(False)
+    if action == "solid_parts":
+        return solid_parts(app, folder, p)
+    if action == "build_wheels":
+        return build_wheels(app, folder, p)
+    if action == "panel_four":
+        return panel_four(app, folder, p)
+    if action == "replay_four":
+        return replay_four(app, folder, p)
+    if action == "survey":
+        return survey(app, folder, p)
+    if action == "snapshot":
+        return snapshot(app, folder, p)
+    if action == "archive":
+        return archive(app, folder, p)
+    if action == "pull":
+        prior = list(app.documents)
+        doc = app.activeDocument
+        if p.get("version"):
+            f = require(
+                app.data.findFileById(p["version"]), "選択した版が見つかりません。"
+            )
+            doc = require(app.documents.open(f, False), "Fusion で設計を開けません。")
+            require(
+                doc.dataFile
+                and doc.dataFile.versionId == p["version"]
+                and not doc.isModified,
+                "別の版または未保存の変更があります。開いている設計を確認してください。",
+            )
+        elif p.get("local"):
+            doc = load_archive(app, folder / "input.f3d")
+        try:
+            return pull(app, doc, folder)
+        finally:
+            if p.get("local") or (
+                p.get("version")
+                and doc not in prior
+                and not doc.isVisible
+                and not doc.isModified
+            ):
+                doc.close(False)
+    if action == "patch":
+        return patch(app, folder, p)
+    if action == "rebuild":
+        return rebuild(app, folder, p)
+    if action == "publish":
+        return publish(app, folder, p)
+    raise ValueError(action)
+
+
+def blank(app):
+    doc = app.documents.add(C.DocumentTypes.FusionDesignDocumentType)
+    d = design(doc)
+    d.designType = F.DesignTypes.DirectDesignType
+    return doc, d
+
+
+def export(d, path, archive=False, component=None):
+    require(
+        not path.exists(),
+        "出力済みのファイルがあります。新しい作業を作成してください。",
+    )
+    m = d.exportManager
+    opt = (
+        m.createFusionArchiveExportOptions(str(path))
+        if archive
+        else m.createSTEPExportOptions(str(path), component)
+    )
+    require(
+        m.execute(opt) and path.is_file() and path.stat().st_size > 0,
+        "書き出し失敗 " + path.name,
+    )
+
+
+def load_archive(app, path):
+    im = app.importManager
+    doc = require(
+        im.importToNewDocument(im.createFusionArchiveImportOptions(str(path))),
+        "F3D の読み込みに失敗しました。",
+    )
+    require(not doc.isSaved, "コピーを作成できません。")
+    return doc
+
+
+def motion_info(j):
+    m = j.jointMotion
+    kind = ["rigid", "revolute", "slider", "cylindrical", "pin_slot", "planar", "ball"][
+        m.jointType
+    ]
+    values = []
+    if kind in ("revolute", "slider", "cylindrical"):
+        for prop, factor in [("rotation", 180 / math.pi), ("slide", 10)]:
+            if not hasattr(m, prop + "Value"):
+                continue
+            lim = getattr(m, prop + "Limits")
+            bounds = [
+                getattr(lim, key + "Value") * factor
+                if getattr(lim, "is" + key.title() + "ValueEnabled")
+                else None
+                for key in ("minimum", "maximum")
+            ]
+            values.append(
+                dict(
+                    prop=prop,
+                    factor=factor,
+                    base=getattr(m, prop + "Value") * factor,
+                    limits=bounds,
+                )
+            )
+    return kind, values
+
+
+def all_joints(root):
+    for attr in ["joints", "asBuiltJoints"]:
+        for j in getattr(root, attr):
+            yield attr, j
+
+
+def history_count(d):
+    if d.designType == F.DesignTypes.DirectDesignType:
+        return 0
+    return d.timeline.count
+
+
+def user_parameters(d):
+    return () if d.designType == F.DesignTypes.DirectDesignType else d.userParameters
+
+
+def stats(d):
+    r = d.rootComponent
+    return dict(
+        timeline=history_count(d),
+        joints=len(r.allJoints),
+        asBuilt=len(r.allAsBuiltJoints),
+        occurrences=r.allOccurrences.count,
+        bodies=r.bRepBodies.count + sum(o.bRepBodies.count for o in r.allOccurrences),
+    )
+
+
+def check_result(app, doc, d, path, validate=None):
+    extra = {}
+    require(d.computeAll(), "Fusion 再計算に失敗しました。")
+    if d.snapshots.hasPendingSnapshot:
+        d.snapshots.add()
+    before = stats(d)
+    export(d, path, True)
+    probe = load_archive(app, path)
+    try:
+        reloaded = design(probe)
+        if validate:
+            extra["checked"] = validate(reloaded)
+        for x, y in zip(d.userParameters, reloaded.userParameters):
+            z = reloaded.userParameters.itemByName(x.name)
+            require(
+                z and (x.unit == "Text" or abs(x.value - z.value) < 1e-6),
+                "変数の再読込エラー " + x.name,
+            )
+        require(
+            d.userParameters.count == reloaded.userParameters.count,
+            "再読込後に変数の数が異なります。",
+        )
+        if d.rootComponent.attributes.itemByName("SolidCraftLink", "meta"):
+            require(
+                extract(reloaded.rootComponent, path.parent)
+                and (path.parent / "embedded.sc").read_bytes()
+                == (path.parent / "source.sc").read_bytes(),
+                "SC データの検証失敗",
+            )
+            (path.parent / "embedded.sc").unlink()
+        for o in d.rootComponent.occurrences:
+            twin = next(
+                (x for x in reloaded.rootComponent.occurrences if x.name == o.name),
+                None,
+            )
+            require(
+                twin
+                and all(abs(a - b) < 1e-4 for a, b in zip(matrix(o), matrix(twin))),
+                "再読込後の配置が異なります " + o.name,
+            )
+        require(
+            stats(reloaded) == before, "再読込後の部品またはジョイント数が異なります。"
+        )
+        for (a, x), (b, y) in zip(
+            all_joints(d.rootComponent), all_joints(reloaded.rootComponent)
+        ):
+            tx, vx = motion_info(x)
+            ty, vy = motion_info(y)
+            require(
+                (a, x.name, tx) == (b, y.name, ty),
+                "再読込後のジョイントが一致しません。",
+            )
+            if tx in ("slider", "revolute", "cylindrical"):
+                axis = (
+                    "slideDirectionVector" if tx == "slider" else "rotationAxisVector"
+                )
+                require(
+                    getattr(x.jointMotion, axis).isEqualTo(
+                        getattr(y.jointMotion, axis)
+                    ),
+                    "再読込後の軸が異なります " + x.name,
+                )
+            for u, v in zip(vx, vy):
+                for l, r in zip([u["base"]] + u["limits"], [v["base"]] + v["limits"]):
+                    require(
+                        l == r or (None not in (l, r) and abs(l - r) < 1e-4),
+                        "再読込後の駆動値が異なります " + x.name,
+                    )
+    finally:
+        probe.close(False)
+        doc.activate()
+    import os
+
+    if os.environ.get("SOLIDCRAFT_LINK_SESSION") and not doc.isSaved:
+        doc.close(False)
+    return dict(**before, verified=True, file=path.name, **extra)
+
+
+def copy_bodies(doc, dest, expected):
+    d = design(doc)
+    r = d.rootComponent
+    mgr = F.TemporaryBRepManager.get()
+    bodies = [mgr.copy(b) for b in r.bRepBodies]
+    for o in r.allOccurrences:
+        for b in o.component.bRepBodies:
+            body = mgr.copy(b)
+            require(mgr.transform(body, o.transform2), "部品配置エラー")
+            bodies.append(body)
+    require(len(bodies) == expected, "STEP と SolidCraft でボディ数が一致しません。")
+    doc.close(False)
+    for body in bodies:
+        require(dest.bRepBodies.add(body), "ボディを追加できません。")
+
+
+def set_limits(j, limits):
+    m = j.jointMotion
+    _, values = motion_info(j)
+    for v, pair in zip(values, limits):
+        lim = getattr(m, v["prop"] + "Limits")
+        lim.isMinimumValueEnabled = False
+        lim.isMaximumValueEnabled = False
+        if pair:
+            for side, bound in zip(("minimum", "maximum"), pair):
+                if bound is not None:
+                    setattr(lim, side + "Value", bound / v["factor"])
+                    setattr(lim, "is" + side.title() + "ValueEnabled", True)
+
+
+def make_joint(root, occs, item):
+    # SolidCraft drives B relative to A. Fusion moves occurrenceOne relative to occurrenceTwo.
+    one, two = occs[item["b"]], occs[item["a"]]
+    typ = item["type"]
+    g = None
+    if typ != "rigid":
+        sk = root.sketches.add(root.xYConstructionPlane)
+        sk.name = "Axis - " + item["name"]
+        pt = C.Point3D.create(*(x / 10 for x in item["point"]))
+        end = C.Point3D.create(*(x + y for x, y in zip(pt.asArray(), item["axis"])))
+        line = sk.sketchCurves.sketchLines.addByTwoPoints(pt, end)
+        line.isConstruction = True
+        g = F.JointGeometry.createByPoint(line.startSketchPoint)
+        if item.get("curve_axis"):
+            g = F.JointGeometry.createByCurve(line, F.JointKeyPointTypes.StartKeyPoint)
+        sk.isLightBulbOn = False
+    ab = root.asBuiltJoints
+    ji = ab.createInput(one, two, g)
+    if typ == "rigid":
+        require(ji.setAsRigidJointMotion(), "剛性ジョイント作成失敗")
+    else:
+        func = {
+            "revolute": ji.setAsRevoluteJointMotion,
+            "slider": ji.setAsSliderJointMotion,
+            "cylindrical": ji.setAsCylindricalJointMotion,
+        }[typ]
+        directions = F.JointDirections
+        principal = next(
+            (
+                t
+                for i, t in enumerate(
+                    (
+                        directions.XAxisJointDirection,
+                        directions.YAxisJointDirection,
+                        directions.ZAxisJointDirection,
+                    )
+                )
+                if abs(item["axis"][i] - 1) < 1e-10
+            ),
+            None,
+        )
+        require(
+            func(directions.ZAxisJointDirection)
+            if item.get("curve_axis")
+            else func(principal)
+            if principal is not None
+            else func(directions.CustomJointDirection, line),
+            "軸を設定できません。",
+        )
+    j = require(ab.add(ji), "ジョイント作成失敗 " + item["name"])
+    j.name = item["name"]
+    if typ != "rigid":
+        m = j.jointMotion
+        actual = (
+            m.slideDirectionVector if typ == "slider" else m.rotationAxisVector
+        ).asArray()
+        require(
+            max(abs(x - y) for x, y in zip(actual, item["axis"])) < 1e-5,
+            "軸方向を再現できません " + j.name + str(actual),
+        )
+    set_limits(j, item["limits"])
+    return j
+
+
+def rebuild(app, folder, p):
+    build = folder / pick_id(p["build"])
+    spec = json.loads((build / "model.json").read_text(encoding="utf8"))
+    doc, d = blank(app)
+    try:
+        if spec.get("history"):
+            return history(app, doc, d, spec, build, p)
+        root = d.rootComponent
+        occs = {}
+        for idx, part in enumerate(spec["parts"]):
+            occ = root.occurrences.addNewComponent(C.Matrix3D.create())
+            occ.component.name = part["name"]
+            occs[part["id"]] = occ
+            im = app.importManager
+            step = im.createSTEPImportOptions(str(build / ("%d.step" % idx)))
+            tmp = require(
+                im.importToNewDocument(step), "STEP 読み込み失敗 " + part["name"]
+            )
+            copy_bodies(tmp, occ.component, part["count"])
+            occ.isGrounded = part["grounded"]
+        if spec.get("anchor"):
+            anchor = root.occurrences.addNewComponent(C.Matrix3D.create())
+            anchor.component.name = "World"
+            anchor.isGrounded = True
+        d.designType = F.DesignTypes.ParametricDesignType
+        root = d.rootComponent
+        occs = {
+            part["id"]: root.occurrences.item(i) for i, part in enumerate(spec["parts"])
+        }
+        if spec.get("anchor"):
+            occs[0] = root.occurrences.item(len(spec["parts"]))
+        for j in spec["joints"]:
+            make_joint(root, occs, j)
+        for v in spec.get("params", []):
+            require(
+                d.userParameters.add(
+                    v["name"],
+                    C.ValueInput.createByString(str(v["value"]) + " " + v["unit"]),
+                    v["unit"],
+                    "SolidCraft",
+                ),
+                v["name"],
+            )
+        if p.get("embed"):
+            embed(root, build / "source.sc")
+        result = check_result(app, doc, d, build / "design.f3d")
+        require(
+            result["asBuilt"] == len(spec["joints"]), "ジョイント数が一致しません。"
+        )
+        return result
+    except Exception:
+        if doc.isValid and not doc.isSaved:
+            doc.close(False)
+        raise
+
+
+def pick_id(s):
+    require(re.fullmatch("[a-f0-9]{32}", s), "ID エラー")
+    return s
+
+
+def embed(root, path):
+    import base64
+    import hashlib
+
+    buf = path.read_bytes()
+    require(len(buf) < 64 * 1024**2, "埋め込みは 64 MB 未満に対応します。")
+    a = root.attributes
+    chunks = [buf[k : k + 512000] for k in range(0, len(buf), 512000)]
+    for i, chunk in enumerate(chunks):
+        require(
+            a.add("SolidCraftLink", str(i), base64.b64encode(chunk).decode("ascii")),
+            "SC 埋め込み失敗",
+        )
+    a.add(
+        "SolidCraftLink",
+        "meta",
+        json.dumps([len(chunks), hashlib.sha256(buf).hexdigest()]),
+    )
+
+
+def extract(root, folder):
+    import base64
+    import hashlib
+
+    a = root.attributes
+    meta = a.itemByName("SolidCraftLink", "meta")
+    if not meta:
+        return False
+    n, sha = json.loads(meta.value)
+    require(0 < n <= 132, "埋め込みデータが大きすぎます。")
+    buf = b"".join(
+        base64.b64decode(a.itemByName("SolidCraftLink", str(i)).value, validate=True)
+        for i in range(n)
+    )
+    require(hashlib.sha256(buf).hexdigest() == sha, "埋め込みファイルの検証失敗")
+    (folder / "embedded.sc").write_bytes(buf)
+    return True
+
+
+def matrix(o):
+    m = o.transform2
+    return [m.getCell(r, c) * (10 if c == 3 else 1) for r in range(3) for c in range(4)]
+
+
+def pull(app, doc, folder, activate=True):
+    require(doc, "デザインがありません。")
+    if activate:
+        doc.activate()
+    d = design(doc)
+    r = d.rootComponent
+    warnings = []
+    info = dict(
+        name=doc.name, parts=[], joints=[], params=[], stats=stats(d), warnings=warnings
+    )
+    if doc.isSaved:
+        f = doc.dataFile
+        info.update(
+            name=f.name,
+            version=f.versionId,
+            revision=f.versionNumber,
+            parent=f.parentFolder.id,
+            modified=doc.isModified,
+        )
+    if doc.documentReferences.count:
+        warnings.append(
+            "外部参照あり。リンクを保つため元設計への反映を無効化しました。"
+        )
+        info["native"] = False
+    else:
+        export(d, folder / "base.f3d", True)
+        info["native"] = True
+    info["embedded"] = extract(r, folder)
+    if r.bRepBodies.count:
+        # Export only bodies owned directly by root; avoid duplicating subassemblies.
+        if r.occurrences.count:
+            mgr = F.TemporaryBRepManager.get()
+            copies = [mgr.copy(b) for b in r.bRepBodies]
+            tmp, td = blank(app)
+            try:
+                for b in copies:
+                    require(
+                        td.rootComponent.bRepBodies.add(b),
+                        "ルートのボディをコピーできません。",
+                    )
+                export(td, folder / "root.step")
+            finally:
+                tmp.close(False)
+                doc.activate()
+        else:
+            export(d, folder / "root.step")
+        info["parts"].append(dict(name="Root", step="root.step", key="", grounded=True))
+    paths = {""}
+    seen = {}
+    for i, o in enumerate(r.occurrences):
+        c = o.component
+        key = o.fullPathName
+        if not (c.bRepBodies.count or c.occurrences.count):
+            warnings.append("形状なし " + key)
+            continue
+        if c.occurrences.count:
+            warnings.append("下位アセンブリを一体化 " + key)
+        if c.id not in seen:
+            seen[c.id] = str(i) + ".step"
+            export(d, folder / seen[c.id], False, c)
+        paths.add(key)
+        info["parts"].append(
+            dict(
+                name=c.name,
+                step=seen[c.id],
+                key=key,
+                grounded=o.isGrounded or o.isGroundToParent,
+                matrix=matrix(o),
+            )
+        )
+    require(info["parts"], "変換できるソリッドがありません。")
+    if r.rigidGroups.count:
+        warnings.append("剛性グループは元の F3D にのみ保持します。")
+    for attr, j in all_joints(r):
+        try:
+            kind, values = motion_info(j)
+            a = j.occurrenceTwo.fullPathName if j.occurrenceTwo else ""
+            b = j.occurrenceOne.fullPathName if j.occurrenceOne else ""
+            require(a in paths and b in paths and a != b, "階層または参照先")
+            require(
+                kind in ("rigid", "revolute", "slider", "cylindrical"), "未対応 " + kind
+            )
+            require(
+                not j.isSuppressed and not getattr(j, "isLocked", False),
+                "抑制またはロック中",
+            )
+            item = dict(name=j.name, group=attr, type=kind, a=a, b=b, values=values)
+            if kind != "rigid":
+                tr = j.transform if attr == "asBuiltJoints" else j.geometryOneTransform
+                m = j.jointMotion
+                axis = (
+                    m.slideDirectionVector if kind == "slider" else m.rotationAxisVector
+                )
+                item.update(
+                    point=[v * 10 for v in tr.translation.asArray()],
+                    axis=list(axis.asArray()),
+                )
+            info["joints"].append(item)
+        except Exception as e:
+            warnings.append(j.name + " を SC で省略 " + str(e))
+    if r.motionLinks.count:
+        warnings.append("モーションリンクは元の F3D にのみ保持します。")
+    for v in user_parameters(d):
+        unit = v.unit
+        if unit in ("mm", "cm", "m", "in", "ft"):
+            scale, out = 10.0, "mm"
+        elif unit in ("rad", "deg"):
+            scale, out = 180 / math.pi, "deg"
+        elif not unit:
+            scale, out = 1.0, "unitless"
+        else:
+            warnings.append("未対応単位 " + v.name + " " + str(unit))
+            continue
+        info["params"].append(
+            dict(
+                name=v.name,
+                unit=out,
+                scale=scale,
+                value=v.value * scale,
+                expr=v.expression,
+            )
+        )
+    return info
+
+
+def patch(app, folder, p):
+    info = json.loads((folder / "fusion.json").read_text(encoding="utf8"))
+    require(info["native"], "外部参照のある設計です。")
+    build = folder / pick_id(p["build"])
+    changes = json.loads((build / "changes.json").read_text(encoding="utf8"))
+    doc = load_archive(app, folder / "base.f3d")
+    try:
+        d = design(doc)
+        r = d.rootComponent
+        require(
+            all(stats(d)[k] == v for k, v in info["stats"].items()),
+            "部品またはジョイントの構成が異なります。",
+        )
+        for v in changes["params"]:
+            param = require(d.userParameters.itemByName(v["name"]), v["name"])
+            param.value = v["value"] / v["scale"]
+        require(d.computeAll(), "パラメータを再計算できません。")
+        for item in changes["joints"]:
+            j = require(
+                getattr(r, item["group"]).itemByName(item["name"]), item["name"]
+            )
+            require(motion_info(j)[0] == item["type"], "ジョイント形式が異なります。")
+            set_limits(j, item["limits"])
+        for item in changes["joints"]:
+            j = getattr(r, item["group"]).itemByName(item["name"])
+            for u in item["values"]:
+                setattr(j.jointMotion, u["prop"] + "Value", u["target"] / u["factor"])
+                if d.snapshots.hasPendingSnapshot:
+                    d.snapshots.add()
+        require(d.computeAll(), "ジョイントを再計算できません。")
+        for item in changes["joints"]:
+            j = getattr(r, item["group"]).itemByName(item["name"])
+            for v, w in zip(motion_info(j)[1], item["values"]):
+                require(
+                    abs(v["base"] - w["target"]) < 1e-4,
+                    "指定した駆動値になりません " + j.name + str(v),
+                )
+        for v in changes["params"]:
+            require(
+                abs(
+                    d.userParameters.itemByName(v["name"]).value * v["scale"]
+                    - v["value"]
+                )
+                < 1e-5,
+                v["name"],
+            )
+        for old in r.attributes.itemsByGroup("SolidCraftLink"):
+            old.deleteMe()
+        if p.get("embed"):
+            embed(r, build / "source.sc")
+        return check_result(app, doc, d, build / "design.f3d")
+    except Exception:
+        if doc.isValid and not doc.isSaved:
+            doc.close(False)
+        raise
+
+
+def publish(app, folder, p):
+    build = folder / pick_id(p["build"])
+    target = app.data.findFolderById(p["folder"])
+    name = p["name"].strip()
+    require(
+        not app.isOffLine and target and name,
+        "保存先またはオンライン状態を確認してください。",
+    )
+    require((build / "verified.json").is_file(), "検証済みのファイルが見つかりません。")
+    require(
+        not any(f.name.casefold() == name.casefold() for f in target.dataFiles),
+        "同名の設計があります。別の名前を指定してください。",
+    )
+    doc = load_archive(app, build / "design.f3d")
+    require(
+        doc.saveAs(name, target, "SolidCraft Link", ""),
+        "クラウドへの別名保存に失敗しました。",
+    )
+    return dict(submitted=True, name=name)
+
+
+def point(coords):
+    return C.Point3D.create(*(float(x) / 10 for x in coords))
+
+
+def literal(expr):
+    try:
+        return (
+            "%g mm" % float(expr)
+            if float(expr).is_integer()
+            else str(float(expr)) + " mm"
+        )
+    except ValueError:
+        return str(expr)
+
+
+def val(expr):
+    return C.ValueInput.createByString(literal(expr))
+
+
+def sketch_at(comp, z):
+    plane = comp.xYConstructionPlane
+    if abs(z) > 1e-8:
+        planes = comp.constructionPlanes
+        opt = planes.createInput()
+        opt.setByOffset(plane, val(z))
+        plane = planes.add(opt)
+        plane.isLightBulbOn = False
+    return comp.sketches.add(plane)
+
+
+def profile_sketch(comp, f, d, sketches):
+    def length(x):
+        return d.fusionUnitsManager.evaluateExpression(literal(x), "mm") * 10
+
+    if f["type"] == "cylinder":
+        axis = f["axis"]
+        require(
+            all(abs(v) < 1e-9 or abs(abs(v) - 1) < 1e-9 for v in axis),
+            "円柱軸に未対応です。",
+        )
+        xaxis = [1, 0, 0] if not axis[0] else [0, 1, 0]
+        yaxis = (
+            C.Vector3D.create(*axis).crossProduct(C.Vector3D.create(*xaxis)).asArray()
+        )
+        sk, local = local_sketch(
+            comp, [distance_mm(d, v) for v in f["base"]], xaxis, list(yaxis)
+        )
+        center = local([0, 0])
+        x, y = center.x * 10, center.y * 10
+        circle = sk.sketchCurves.sketchCircles.addByCenterRadius(
+            center, length(f["radius"]) / 10
+        )
+        circle.centerSketchPoint.isFixed = True
+        sk.sketchDimensions.addRadialDimension(
+            circle, point([x + length(f["radius"]) + 5, y + 6, 0])
+        ).parameter.expression = literal(f["radius"])
+    elif f["type"] == "box":
+        x, y, z = [distance_mm(d, v) for v in f["corner"]]
+        w, h = length(f["length"]), length(f["width"])
+        if f.get("centred"):
+            x, y, z = x - w / 2, y - h / 2, z - length(f["height"]) / 2
+        sk = sketch_at(comp, z)
+        lines = sk.sketchCurves.sketchLines.addTwoPointRectangle(
+            point([x, y, 0]), point([x + w, y + h, 0])
+        )
+        lines.item(0).startSketchPoint.isFixed = True
+        for i in (0, 1):
+            line = lines.item(i)
+            a, b = line.startSketchPoint, line.endSketchPoint
+            horizontal = abs(a.geometry.x - b.geometry.x) > 1e-7
+            dim = sk.sketchDimensions.addDistanceDimension(
+                a,
+                b,
+                1 if horizontal else 2,
+                point(
+                    [x + w / 2, y - 6, 0] if horizontal else [x + w + 6, y + h / 2, 0]
+                ),
+            )
+            dim.parameter.expression = literal(f["length" if horizontal else "width"])
+    else:
+        plane = f["plane"]
+        if plane.get("type") == "custom":
+            pl = plane["plane"]
+            sk, local = local_sketch(
+                comp,
+                [distance_mm(d, x) for x in pl["origin"]],
+                pl["x_dir"],
+                pl["y_dir"],
+            )
+        else:
+            x, y = {
+                "XY": ([1, 0, 0], [0, 1, 0]),
+                "XZ": ([1, 0, 0], [0, 0, 1]),
+                "YZ": ([0, 1, 0], [0, 0, 1]),
+            }[plane["name"]]
+            sk, local = local_sketch(comp, [0, 0, 0], x, y)
+        raw = f["sketch"]
+        pts = [local(p["pos"]) for p in raw["points"]]
+        circles = []
+        made = {}
+        lines = []
+        for curve in raw["curves"]:
+            if curve["type"] == "line":
+                a, b = curve["a"], curve["b"]
+                obj = sk.sketchCurves.sketchLines.addByTwoPoints(
+                    made.get(a, pts[a]), made.get(b, pts[b])
+                )
+                made[a], made[b] = obj.startSketchPoint, obj.endSketchPoint
+                lines.append(obj)
+            elif curve["type"] == "circle":
+                obj = sk.sketchCurves.sketchCircles.addByCenterRadius(
+                    pts[curve["c"]], curve["r"] / 10
+                )
+                circles.append(obj)
+                made[curve["c"]] = obj.centerSketchPoint
+            else:
+                raise ValueError("スケッチ曲線未対応 " + curve["type"])
+            sketches[("curve", f["id"], curve["id"])] = obj
+            obj.isConstruction = curve.get("construction", False)
+        for c in raw.get("constraints", []):
+            if c["type"] in ("horizontal", "vertical"):
+                op = (
+                    sk.geometricConstraints.addHorizontal
+                    if c["type"] == "horizontal"
+                    else sk.geometricConstraints.addVertical
+                )
+                op(lines[c["l"]])
+            elif c["type"] in ("diameter", "radius"):
+                circ = circles[c["c"]]
+                pt = circ.centerSketchPoint.geometry.copy()
+                pt.x += circ.radius + 0.5
+                pt.y += 0.5
+                fn = (
+                    sk.sketchDimensions.addDiameterDimension
+                    if c["type"] == "diameter"
+                    else sk.sketchDimensions.addRadialDimension
+                )
+                dim = fn(circ, pt)
+                dim.parameter.expression = literal(
+                    f.get("expressions", {}).get(c.get("param"), c["value"])
+                )
+            elif c["type"] == "coincident" and 0 in (c["p"], c["q"]):
+                made[max(c["p"], c["q"])].isFixed = True
+            else:
+                raise ValueError("スケッチ拘束未対応 " + c["type"])
+    sk.name = f["name"] if f["type"] == "sketch" else f["name"] + " profile"
+    return sk
+
+
+def replay(comp, f, d, sketches):
+    kind = f["type"]
+    if kind == "sketch":
+        sketches[f["id"]] = profile_sketch(comp, f, d, sketches)
+        return
+    if kind in ("box", "cylinder", "extrude"):
+        if kind == "extrude":
+            sk = sketches[f["sketch"]]
+            extent = f["extent"]
+            require(
+                extent["direction"] in ("positive", "negative", "symmetric")
+                and f["profiles"]["type"] == "all",
+                "未対応の押し出し範囲です。",
+            )
+            height = extent["distance"]
+        else:
+            sk = profile_sketch(comp, f, d, sketches)
+            height = f["height"]
+        require(sk.profiles.count == 1, "単一プロファイルのみ対応")
+        op = {"new_body": 3, "join": 0, "cut": 1, "intersect": 2}[f["operation"]]
+        tool = comp.features.extrudeFeatures
+        if kind == "extrude" and (
+            extent["direction"] != "positive" or extent.get("taper")
+        ):
+            inp = tool.createInput(sk.profiles.item(0), op)
+            taper = angle_input(extent["taper"]) if extent.get("taper") else None
+            if extent["direction"] == "symmetric":
+                require(
+                    inp.setSymmetricExtent(
+                        val(height), extent.get("convention") == "total_distance", taper
+                    ),
+                    "対称押し出し失敗",
+                )
+            else:
+                direction = (
+                    F.ExtentDirections.PositiveExtentDirection
+                    if extent["direction"] == "positive"
+                    else F.ExtentDirections.NegativeExtentDirection
+                )
+                require(
+                    inp.setOneSideExtent(
+                        F.DistanceExtentDefinition.create(val(height)), direction, taper
+                    ),
+                    "押し出し範囲エラー",
+                )
+            feat = tool.add(inp)
+        else:
+            feat = tool.addSimple(sk.profiles.item(0), val(height), op)
+        sk.isLightBulbOn = False
+        if op == 3:
+            feat.bodies.item(0).name = f["body_names"][0]
+            if kind == "box" and "id" in f:
+                sketches[("box", f["id"])] = feat.bodies.item(0).name
+    elif kind in ("fillet", "chamfer"):
+        edges = C.ObjectCollection.create()
+        for i, xyz in enumerate(f["edges"]):
+            # SC keeps pick points at the original size. Re-resolve two named
+            # box faces on the resized body, then require a single edge hit.
+            names = f.get("edge_names") or []
+            match = (
+                re.fullmatch(r"F(\d+):([+-])([xyz])\|F\1:([+-])([xyz])", names[i] or "")
+                if i < len(names)
+                else None
+            )
+            body_name = sketches.get(("box", int(match[1]))) if match else None
+            if body_name and match[3] != match[5]:
+                candidates = [b for b in comp.bRepBodies if b.name == body_name]
+                require(len(candidates) == 1, "エッジの元のボディを特定できません。")
+                box = candidates[0].preciseBoundingBox
+                lo, hi = box.minPoint.asArray(), box.maxPoint.asArray()
+                xyz = [5 * (u + v) for u, v in zip(lo, hi)]
+                for sign, axis in [(match[2], match[3]), (match[4], match[5])]:
+                    idx = "xyz".index(axis)
+                    xyz[idx] = 10 * (hi if sign == "+" else lo)[idx]
+            pt = point(xyz)
+            matches = []
+            for body in comp.bRepBodies:
+                for edge in body.edges:
+                    ok, t = edge.evaluator.getParameterAtPoint(pt)
+                    if not ok:
+                        continue
+                    ok, nearest = edge.evaluator.getPointAtParameter(t)
+                    if ok and pt.distanceTo(nearest) < 1e-5:
+                        matches.append(edge)
+            require(len(matches) == 1, "フィレットのエッジが一意に決まりません。")
+            edges.add(matches[0])
+        if kind == "chamfer":
+            chamfers = comp.features.chamferFeatures
+            inp = chamfers.createInput2()
+            inp.chamferEdgeSets.addEqualDistanceChamferEdgeSet(
+                edges, val(f["distance"]), False
+            )
+            feat = chamfers.add(inp)
+        else:
+            fillets = comp.features.filletFeatures
+            inp = fillets.createInput()
+            inp.edgeSetInputs.addConstantRadiusEdgeSet(edges, val(f["radius"]), False)
+            feat = fillets.add(inp)
+    elif kind == "hole":
+        require(
+            f["hole"]["type"] == "simple" and f["direction"][2] < -0.999999,
+            "下向き貫通穴のみ対応",
+        )
+        pt = point(f["position"])
+        faces = [
+            face
+            for b in comp.bRepBodies
+            for face in b.faces
+            if C.Plane.cast(face.geometry)
+            and abs(face.pointOnFace.z - pt.z) < 1e-5
+            and abs(face.geometry.normal.z) > 0.999999
+        ]
+        require(len(faces) == 1, "穴を開ける面が一意に決まりません。")
+        holes = comp.features.holeFeatures
+        inp = holes.createSimpleInput(val(f["diameter"]))
+        holes_sketch = comp.sketches.add(faces[0])
+        hole_pt = holes_sketch.sketchPoints.add(holes_sketch.modelToSketchSpace(pt))
+        require(inp.setPositionBySketchPoint(hole_pt), "穴位置エラー")
+        if f.get("depth"):
+            inp.tipAngle = val("180 deg")
+            require(inp.setDistanceExtent(val(f["depth"])), "穴深さを設定できません。")
+        else:
+            inp.setAllExtent(F.ExtentDirections.PositiveExtentDirection)
+        inp.participantBodies = [faces[0].body]
+        feat = holes.add(inp)
+        holes_sketch.isLightBulbOn = False
+    else:
+        feat = operations(comp, f, d, sketches)
+    feat.name = f["name"]
+    sketches[("feature", f["id"])] = feat
+    require(feat.healthState == 0, "加工に警告があります。" + f["name"])
+
+
+def history(app, doc, d, spec, build, p):
+    d.designType = F.DesignTypes.ParametricDesignType
+    r = d.rootComponent
+    occs = {}
+    comps = {}
+    sketches = {}
+    for v in spec.get("params", []):
+        require(
+            d.userParameters.add(
+                v["name"],
+                C.ValueInput.createByString(str(v["value"]) + " " + v["unit"]),
+                v["unit"],
+                "SolidCraft",
+            ),
+            v["name"],
+        )
+    for part in spec["parts"]:
+        m = C.Matrix3D.create()
+        if part["transform"]:
+            for a, row in enumerate(part["transform"]):
+                for b, x in enumerate(row):
+                    m.setCell(b, a, x / 10 if a == 3 and b < 3 else x)
+        o = r.occurrences.addNewComponent(m)
+        o.component.name = part["name"]
+        o.isGrounded = part["grounded"]
+        occs[part["id"]] = o
+        comps[part["component"]] = o.component
+    if spec.get("anchor"):
+        occs[0] = r.occurrences.addNewComponent(C.Matrix3D.create())
+        occs[0].component.name = "World"
+        occs[0].isGrounded = True
+    for f in spec["features"]:
+        try:
+            replay(comps[f.get("component", 0)], f, d, sketches)
+        except Exception as exc:
+            raise RuntimeError(f["name"] + " / " + str(exc)) from exc
+    for j in spec["joints"]:
+        make_joint(r, occs, j)
+    require(d.computeAll(), "再計算失敗")
+
+    def validate(design):
+        verify_solids(design, spec["measure"])
+        return dict(bodies=len(spec["measure"]), features=len(spec["features"]))
+
+    validate(d)
+    if p.get("embed"):
+        embed(r, build / "source.sc")
+    return check_result(app, doc, d, build / "design.f3d", validate)
+
+
+def document_inventory(d):
+    r = d.rootComponent
+    return dict(
+        stats=stats(d),
+        sketches=sum(c.sketches.count for c in d.allComponents),
+        components=d.allComponents.count,
+        roots=r.occurrences.count,
+        params=d.userParameters.count,
+        types=[
+            j.jointMotion.jointType
+            for j in [*r.allJoints, *r.allAsBuiltJoints]
+            if j.jointMotion
+        ],
+        rootjoints=r.joints.count + r.asBuiltJoints.count,
+    )
+
+
+def cloud_read(app, p):
+    f = require(app.data.findFileById(p["version"]), "この版を取得できません。")
+    require(f.versionId == p["version"], "設計の版が異なります。")
+    prior = list(app.documents)
+    doc = require(app.documents.open(f, False), "設計を開けません。")
+    try:
+        require(
+            not doc.isModified and doc.dataFile.versionId == p["version"],
+            "未保存の変更または版の相違があります。",
+        )
+        d = design(doc)
+        return dict(
+            name=f.name,
+            version=f.versionId,
+            v=f.versionNumber,
+            latestId=f.latestVersion.versionId,
+            linked=doc.documentReferences.count,
+            top=[
+                (
+                    o.name,
+                    o.component.occurrences.count,
+                    o.component.joints.count,
+                    o.isReferencedComponent,
+                )
+                for o in list(d.rootComponent.occurrences)[:8]
+            ],
+            **document_inventory(d),
+        )
+    finally:
+        if doc not in prior and not doc.isVisible and not doc.isModified:
+            doc.close(False)
+
+
+def safe_attr(obj, field, default=None):
+    try:
+        return getattr(obj, field)
+    except Exception:
+        return default
+
+
+def joint_path(j):
+    ac = safe_attr(j, "assemblyContext")
+    return ac.fullPathName if ac else ""
+
+
+def endpoint(j, attr):
+    key = safe_attr(safe_attr(j, attr), "fullPathName")
+    if not key:
+        key = safe_attr(safe_attr(safe_attr(j, "nativeObject"), attr), "fullPathName")
+        if key and joint_path(j):
+            key = joint_path(j) + "+" + key
+    return key or ""
+
+
+def origin(j):
+    v = safe_attr(safe_attr(j, "geometryOneTransform"), "translation")
+    return [x * 10 for x in v.asArray()] if v else None
+
+
+def separate_names(root):
+    # Externally linked designs may give distinct occurrences the exact
+    # same fullPathName. Match component identities, never traversal order.
+    from collections import defaultdict
+
+    by_path = defaultdict(list)
+    for occ in root.allOccurrences:
+        by_path[occ.fullPathName].append(occ)
+    aliases = {}
+    for path, group in by_path.items():
+        if len(group) == 1:
+            continue
+        ids = sorted(o.component.id for o in group)
+        require(len(set(ids)) == len(ids), "同じ配置と部品 ID が重複 " + path)
+        aliases[path] = {
+            ident: path + " [" + str(n) + "]" for n, ident in enumerate(ids, 1)
+        }
+        require(
+            not any(k in by_path for k in aliases[path].values()),
+            "配置名が衝突 " + path,
+        )
+    return aliases
+
+
+def named(key, occ, aliases):
+    if key not in aliases:
+        return key
+    require(occ, "配置の参照がありません " + key)
+    return require(aliases[key].get(occ.component.id), "配置の ID が異なります " + key)
+
+
+def audit(d, aliases=None, *, checkpoint=lambda msg: None):
+    r = d.rootComponent
+    aliases = aliases or {}
+
+    def target(j, attr):
+        key = endpoint(j, attr)
+        if key not in aliases:
+            return key
+        occ = safe_attr(j, attr) or safe_attr(safe_attr(j, "nativeObject"), attr)
+        return named(key, occ, aliases)
+
+    motion = []
+    for group, items in [
+        ("joints", r.allJoints),
+        ("asBuiltJoints", r.allAsBuiltJoints),
+    ]:
+        for i, j in enumerate(items):
+            if i % 32 == 0:
+                checkpoint(f"ジョイントを確認中（{len(motion):,} 件確認済み）")
+            try:
+                kind, values = motion_info(j)
+                m = j.jointMotion
+                axis = safe_attr(
+                    m,
+                    "slideDirectionVector"
+                    if kind == "slider"
+                    else "rotationAxisVector",
+                )
+                axis = list(axis.asArray()) if axis else None
+            except Exception:
+                kind, values, axis = "unknown", [], None
+            motion.append(
+                dict(
+                    group=group,
+                    path=joint_path(j),
+                    name=j.name,
+                    a=target(j, "occurrenceTwo"),
+                    b=target(j, "occurrenceOne"),
+                    point=origin(j) if kind != "rigid" else None,
+                    type=kind,
+                    values=values,
+                    axis=axis,
+                    suppressed=safe_attr(j, "isSuppressed"),
+                    locked=safe_attr(j, "isLocked"),
+                    health=safe_attr(j, "healthState"),
+                )
+            )
+    history = []
+    total = history_count(d)
+    for i in range(total):
+        if i % 64 == 0:
+            checkpoint(f"加工履歴を確認中（{i:,} / {total:,} 件）")
+        o = d.timeline.item(i)
+        history.append(
+            [
+                o.name,
+                safe_attr(safe_attr(o, "entity"), "objectType", ""),
+                safe_attr(o, "isSuppressed"),
+                safe_attr(o, "healthState"),
+            ]
+        )
+    groups = [
+        dict(
+            name=g.name,
+            suppressed=safe_attr(g, "isSuppressed"),
+            members=sorted(named(o.fullPathName, o, aliases) for o in g.occurrences),
+        )
+        for g in r.allRigidGroups
+    ]
+    return dict(
+        stats=stats(d),
+        history=history,
+        joints=motion,
+        groups=groups,
+        params=[[v.name, v.expression, v.unit] for v in user_parameters(d)],
+        occ={
+            named(o.fullPathName, o, aliases): [o.component.bRepBodies.count, matrix(o)]
+            for o in r.allOccurrences
+        },
+        sketchCount=sum(c.sketches.count for c in d.allComponents),
+        components=d.allComponents.count,
+    )
+
+
+def dump(file, raw):
+    file.write_text(
+        json.dumps(raw, ensure_ascii=False, allow_nan=False), encoding="utf8"
+    )
+
+
+class ReceiveCancelled(Exception):
+    pass
+
+
+def receive_checkpoint(folder, p, message=None):
+    if not p.get("watchReceive"):
+        return
+    if (folder / "receive.stop").exists():
+        raise ReceiveCancelled()
+    if message:
+        try:
+            temp = folder / "receive.tmp"
+            dump(temp, message)
+            temp.replace(folder / "receive.json")
+        except OSError:
+            pass  # A progress display must not interrupt a read.
+
+
+def snapshot(app, folder, p):
+    try:
+        return read_snapshot(app, folder, p)
+    except ReceiveCancelled:
+        return {"cancelled": True}
+
+
+def read_snapshot(app, folder, p):
+    import os
+
+    f = require(app.data.findFileById(p["version"]), "ファイルがありません。")
+    require(f.versionId == p["version"], "別の版です。")
+    receive_checkpoint(folder, p, "Fusion で設計と参照先を読み込み中")
+    prior = list(app.documents)
+    doc = require(app.documents.open(f, False), "設計を開けません。")
+    # Fusion may surface read-only children even for a hidden open. Only
+    # track documents created synchronously by our own open operation.
+    children = []
+    if p.get("part") and os.getenv("SOLIDCRAFT_LINK_SESSION"):
+        children = [x for x in app.documents if x not in prior and x != doc]
+    try:
+        require(
+            not doc.isModified and doc.dataFile.versionId == p["version"],
+            "未保存の変更または版の相違があります。",
+        )
+        receive_checkpoint(folder, p, "配置とジョイントを確認中")
+        d = design(doc)
+        aliases = separate_names(d.rootComponent) if p.get("part") else {}
+        source = audit(
+            d, aliases, checkpoint=lambda msg: receive_checkpoint(folder, p, msg)
+        )
+        receive_checkpoint(folder, p, "履歴と形状を記録中")
+        if aliases:
+            dump(folder / "aliases.json", aliases)
+        if p.get("compare"):
+            dump(folder / "cloud-audit.json", source)
+            return source["stats"]
+        dump(folder / "original.json", source)
+        part = None
+        if (
+            p.get("part")
+            and not doc.documentReferences.count
+            and not source["occ"]
+            and source["stats"]["bodies"]
+        ):
+            part = pull(app, doc, folder, activate=False)
+        elif not doc.documentReferences.count:
+            export(d, folder / "base.f3d", True)
+        if p.get("part") and doc.documentReferences.count:
+            geometry_index(app, folder, p, opened=doc)
+            dump(
+                folder / "references.json",
+                [
+                    dict(name=r.dataFile.name, version=r.dataFile.versionId)
+                    for r in doc.documentReferences
+                    if safe_attr(r, "dataFile")
+                ],
+            )
+        return dict(
+            part=part,
+            name=f.name,
+            revision=f.versionNumber,
+            version=f.versionId,
+            parent=f.parentFolder.id,
+            linked=doc.documentReferences.count,
+            stats=source["stats"],
+            native=(folder / "base.f3d").exists(),
+        )
+    finally:
+        if doc not in prior and not doc.isVisible and not doc.isModified:
+            doc.close(False)
+        # A cold download can expose a child whose parent session is still
+        # being released. Give Fusion a full event turn before closing it.
+        # Keep handles in-process, never identify a user document by its name.
+        deferred = globals().get("pending_closes")
+        if children and p.get("watchReceive") and deferred is not None:
+            dump(folder / "receive-close.json", True)
+            deferred[folder.name] = children
+        else:
+            close_dependencies(app, children)
+
+
+def close_dependencies(app, children):
+    # Closing one dependency can invalidate several other Fusion wrappers.
+    for child in reversed(children):
+        if not safe_attr(child, "isValid", False) or child not in list(app.documents):
+            continue
+        if child != app.activeDocument and child.isSaved and not child.isModified:
+            child.close(False)
+
+
+def insert_copy(app, root, source, pin, children):
+    import os
+
+    before = list(app.documents)
+    try:
+        return require(
+            root.occurrences.addByInsert(source, C.Matrix3D.create(), pin), "挿入失敗"
+        )
+    finally:
+        if os.getenv("SOLIDCRAFT_LINK_SESSION"):
+            children.extend(x for x in app.documents if x not in before)
+
+
+def component_mesh(c, sub, full):
+    import array
+    import hashlib
+    import struct
+
+    rows = []
+    for body in c.bRepBodies:
+        calc = body.meshManager.createMeshCalculator()
+        calc.surfaceTolerance = 0.065 if full else 0.034
+        calc.maxNormalDeviation = 0.6 if full else 0.40
+        mesh = require(calc.calculate(), c.name + " / " + body.name)
+        coords = array.array("d", (v * 10 for v in mesh.nodeCoordinatesAsDouble))
+        indices = array.array("I", mesh.nodeIndices)
+        raw = (
+            struct.pack("<8sQQ", b"SCMESH01", len(coords), len(indices))
+            + coords.tobytes()
+            + indices.tobytes()
+        )
+        digest = hashlib.sha256(raw).hexdigest() + ".mesh"
+        (sub / digest).write_bytes(raw)
+        rows.append(dict(name=body.name, blob=digest))
+    return rows
+
+
+def geometry_index(app, folder, p, opened=None):
+
+    prior = list(app.documents)
+    if opened is not None:
+        doc = opened
+    elif (folder / "base.f3d").is_file():
+        doc = load_archive(app, folder / "base.f3d")
+    else:
+        f = require(app.data.findFileById(p["version"]), "取得に失敗")
+        require(f.versionId == p["version"], "別の版です。")
+        doc = app.documents.open(f, False)
+        require(
+            not doc.isModified and doc.dataFile.versionId == p["version"],
+            "未保存または版が異なります。",
+        )
+    try:
+        d = design(doc)
+        root = d.rootComponent
+        if p.get("full"):
+            details = []
+            for body in root.bRepBodies:
+                details.append(
+                    dict(
+                        name=body.name,
+                        volume=body.volume * 1000,
+                        box=[
+                            pt.asArray()
+                            for pt in [
+                                body.preciseBoundingBox.minPoint,
+                                body.preciseBoundingBox.maxPoint,
+                            ]
+                        ],
+                        edges=body.edges.count,
+                        faces=body.faces.count,
+                    )
+                )
+            dump(folder / "rootBodies.json", details)
+            dump(
+                folder / "poses.json",
+                [
+                    [o.fullPathName, matrix(o), o.component.id]
+                    for o in root.allOccurrences
+                ],
+            )
+        seen = set()
+        items = {}
+        nodes = []
+        sub = folder / "meshes"
+        sub.mkdir(exist_ok=True)
+
+        aliases_path = folder / "aliases.json"
+        aliases = (
+            json.loads(aliases_path.read_text(encoding="utf8"))
+            if aliases_path.is_file()
+            else {}
+        )
+
+        def visit(c, key, raw=""):
+            if len(nodes) % 32 == 0:
+                receive_checkpoint(
+                    folder, p, f"形状を取得中（配置 {len(nodes):,} 件処理済み）"
+                )
+            if c.id not in items:
+                rows = []
+                items[c.id] = rows
+                rows.extend(component_mesh(c, sub, p.get("full")))
+            for o in c.occurrences:
+                original = (raw + "+" if raw else "") + o.name
+                path = (
+                    named(original, o, aliases)
+                    if aliases
+                    else (key + "+" if key else "") + o.name
+                )
+                require(
+                    not aliases or not key or path.startswith(key + "+"),
+                    "下位の配置名が曖昧です " + path,
+                )
+                label = path
+                if p.get("full"):
+                    k = 2
+                    while path in seen:
+                        path = label + " [" + str(k) + "]"
+                        k += 1
+                    seen.add(path)
+                nodes.append(
+                    dict(
+                        key=path,
+                        parent=key,
+                        transform=matrix(o),
+                        grounded=bool(
+                            safe_attr(o, "isGrounded", False)
+                            or safe_attr(o, "isGroundToParent", False)
+                        ),
+                        type=o.component.id,
+                        name=o.component.name,
+                    )
+                )
+                visit(o.component, path, original)
+
+        visit(root, "")
+        dump(folder / "mesh-index.json", dict(root=root.id, items=items, nodes=nodes))
+        if not (folder / "original.json").exists():
+            dump(folder / "original.json", audit(d))
+        return dict(parts=len(nodes), definitions=len(items))
+    finally:
+        if (
+            opened is None
+            and doc not in prior
+            and (not doc.isSaved or (not doc.isVisible and not doc.isModified))
+        ):
+            doc.close(False)
+
+
+def archive(app, folder, p):
+    build = folder / pick_id(p["build"])
+    changes = json.loads((build / "changes.json").read_text(encoding="utf8"))
+    doc = load_archive(app, folder / "base.f3d")
+    try:
+        d = design(doc)
+        r = d.rootComponent
+        if (folder / "parts.json").is_file():
+            expand(d)
+        dump(build / "before.json", audit(d))
+        for change in changes:
+            target = require(
+                r.joints.itemByName(change["old"]), "ジョイント名が一致しません。"
+            )
+            require(
+                not r.joints.itemByName(change["new"]), "ジョイント名が重複します。"
+            )
+            change["timeline"] = target.timelineObject.index
+            target.name = change["new"]
+            require(target.name == change["new"], "改名できません。")
+        dump(build / "applied.json", changes)
+        for old in r.attributes.itemsByGroup("SolidCraftLink"):
+            old.deleteMe()
+        if p["embed"]:
+            embed(r, build / "source.sc")
+        export(d, build / "design.f3d", True)
+    finally:
+        doc.close(False)
+    probe = load_archive(app, build / "design.f3d")
+    try:
+        d = design(probe)
+        if (folder / "parts.json").is_file():
+            expand(d)
+        result = audit(d)
+        dump(build / "returned.json", result)
+        if p["embed"]:
+            require(
+                extract(d.rootComponent, build)
+                and (build / "embedded.sc").read_bytes()
+                == (build / "source.sc").read_bytes(),
+                "SC 原本の復元に失敗しました。",
+            )
+        return result["stats"]
+    finally:
+        probe.close(False)
+
+
+def dimensions(d):
+    result = []
+    for p in d.allParameters:
+        obj = safe_attr(p, "createdBy")
+        if not obj:
+            continue
+        result.append(
+            dict(
+                name=p.name,
+                unit=p.unit,
+                role=safe_attr(p, "role"),
+                value=safe_attr(p, "value"),
+                expr=safe_attr(p, "expression"),
+                component=safe_attr(safe_attr(p, "component"), "name"),
+                feature=safe_attr(obj, "name"),
+                type=obj.objectType,
+                index=safe_attr(safe_attr(obj, "timelineObject"), "index"),
+            )
+        )
+    return result
+
+
+def preflight(d, folder):
+    dump(folder / "dimensions.json", dimensions(d))
+    dump(folder / "original.json", audit(d))
+    export(d, folder / "base.f3d", True)
+    return stats(d)
+
+
+def sample_pair(app, folder):
+    recipe = json.loads((folder / "pair.json").read_text(encoding="utf8"))
+    doc = app.documents.add(C.DocumentTypes.FusionDesignDocumentType)
+    try:
+        d = design(doc)
+        root = d.rootComponent
+        d.designType = F.DesignTypes.ParametricDesignType
+        occs = {}
+        for end, row in recipe["parts"].items():
+            src = require(
+                app.data.findFileById(row["version"]), "部品が見つかりません。"
+            )
+            require(
+                src.versionId == row["version"] and not src.hasChildReferences,
+                "参照先が異なります。",
+            )
+            m = C.Matrix3D.create()
+            for i, v in enumerate(row["transform"]):
+                m.setCell(i // 4, i % 4, v / 10 if i % 4 == 3 else v)
+            o = require(root.occurrences.addByInsert(src, m, False), "部品の挿入失敗")
+            occs[end] = o
+            if end == "a":
+                o.isGrounded = True
+        require(not doc.documentReferences.count, "外部参照が残っています。")
+        make_joint(root, occs, recipe["joint"])
+        d.computeAll()
+        return preflight(d, folder)
+    finally:
+        doc.close(False)
+
+
+def discover(app, folder, p):
+    doc = load_archive(app, folder / "base.f3d")
+    try:
+        d = design(doc)
+        expand(d)
+        r = d.rootComponent
+        require(
+            0 < r.occurrences.count <= 16
+            and r.occurrences.count == r.allOccurrences.count
+            and not r.bRepBodies.count
+            and len(r.allRigidGroups) == 0,
+            "単層・16部品以内の単独アセンブリを選んでください。",
+        )
+        info = native_read(d)
+        require(
+            all(o.component.bRepBodies.count == 1 for o in r.occurrences),
+            "各部品にソリッド1個が必要です。",
+        )
+        require(
+            len({o.component.id for o in r.occurrences}) == r.occurrences.count,
+            "共有部品の加工には対応していません。",
+        )
+        dump(folder / "expanded.json", audit(d))
+        rows = []
+        for n, o in enumerate(r.occurrences):
+            comp = o.component
+            row = dict(
+                key=o.fullPathName,
+                name=comp.name,
+                grounded=o.isGrounded,
+                volume=info["bodies"][o.fullPathName][0]["volume"],
+            )
+            rows.append(row)
+            ex = comp.features.extrudeFeatures
+            e = ex.item(ex.count - 1) if ex.count else None
+            if (
+                e
+                and e.operation == 1
+                and not e.isSuppressed
+                and not e.hasTwoExtents
+                and F.DistanceExtentDefinition.cast(e.extentOne)
+            ):
+                m = e.extentOne.distance
+                idx = e.timelineObject.index
+                valid = not m.dependencyParameters.count and m.value < 0
+                cut = dict(
+                    index=idx,
+                    distance=m.name,
+                    old=m.value * 10,
+                    occurrence=o.fullPathName,
+                )
+                if valid:
+                    try:
+                        e.timelineObject.rollTo(True)
+                        prof = e.profile
+                        profiles = (
+                            list(prof) if C.ObjectCollection.cast(prof) else [prof]
+                        )
+                        circles = []
+                        for pr in profiles:
+                            if not F.Profile.cast(pr) or pr.profileLoops.count != 1:
+                                break
+                            curves = pr.profileLoops.item(0).profileCurves
+                            geom = F.SketchCircle.cast(curves.item(0).sketchEntity)
+                            sk = pr.parentSketch
+                            if (
+                                curves.count != 1
+                                or not geom
+                                or sk.xDirection.crossProduct(sk.yDirection).z
+                                < 0.999999
+                            ):
+                                break
+                            coords = [
+                                v * 10
+                                for v in geom.centerSketchPoint.worldGeometry.asArray()
+                            ]
+                            circles.append([coords, geom.radius * 10])
+                        if (
+                            circles
+                            and len(circles) == len(profiles)
+                            and all(
+                                abs(c[0][2] - circles[0][0][2]) < 1e-6 for c in circles
+                            )
+                        ):
+                            export(d, folder / ("part%d.step" % n), False, comp)
+                            row.update(cut=cut, circles=circles)
+                    finally:
+                        d.timeline.moveToEnd()
+            if "cut" not in row:
+                export(d, folder / ("part%d.step" % n), False, comp)
+        for j, ab in zip(
+            [x for x in info["joints"] if x["group"] == "asBuiltJoints"],
+            r.allAsBuiltJoints,
+        ):
+            if j["type"] != "rigid" and not j["point"]:
+                j["point"] = [v * 10 for v in ab.transform.translation.asArray()]
+        dump(folder / "parts.json", dict(rows=rows, joints=info["joints"]))
+        return info["stats"]
+    finally:
+        doc.close(False)
+
+
+def expand(d):
+    for g in d.timeline.timelineGroups:
+        g.isCollapsed = False
+
+
+def bodies(d):
+    out = {}
+    for o in d.rootComponent.allOccurrences:
+        bs = o.component.bRepBodies
+        if bs.count:
+            out[o.fullPathName] = [
+                dict(
+                    volume=b.getPhysicalProperties(
+                        F.CalculationAccuracy.HighCalculationAccuracy
+                    ).volume
+                    * 1000,
+                    box=[
+                        [t * 10 for t in pt.asArray()]
+                        for pt in (
+                            b.preciseBoundingBox.minPoint,
+                            b.preciseBoundingBox.maxPoint,
+                        )
+                    ],
+                )
+                for b in bs
+            ]
+    return out
+
+
+def native_read(d):
+    expand(d)
+    result = audit(d)
+    result["bodies"] = bodies(d)
+    result["offsets"] = {
+        j.name: j.offset.value * 10
+        for j in d.rootComponent.joints
+        if safe_attr(j, "offset")
+    }
+    result["offsetNames"] = {
+        j.name: j.offset.name for j in d.rootComponent.joints if safe_attr(j, "offset")
+    }
+    result["circles"] = (
+        {
+            o.fullPathName: [
+                [*(v.origin.asArray()), v.radius * 10]
+                for b in o.component.bRepBodies
+                for face in b.faces
+                if (v := C.Cylinder.cast(face.geometry))
+            ]
+            for o in d.rootComponent.allOccurrences
+        }
+        if d.rootComponent.allOccurrences.count < 20
+        else {}
+    )
+    result["lengths"] = {
+        p.name: p.value * 10 for p in d.allParameters if p.unit == "mm"
+    }
+    return result
+
+
+def change_native(app, folder, p):
+    build = folder / pick_id(p["build"])
+    changes = json.loads((build / "changes.json").read_text(encoding="utf8"))
+    doc = load_archive(app, folder / "base.f3d")
+    try:
+        d = design(doc)
+        expand(d)
+        r = d.rootComponent
+        dump(build / "before.json", native_read(d))
+        for item in changes["cuts"]:
+            t = d.timeline.item(item["index"])
+            e = F.ExtrudeFeature.cast(t.entity)
+            require(
+                e
+                and e.operation == 1
+                and e.extentOne.distance.name == item["distance"],
+                "切り取りの対応を確認できません。",
+            )
+            e = e.nativeObject or e
+            if item.get("circles"):
+                e.timelineObject.rollTo(True)
+                profiles = e.profile
+                refs = (
+                    [pr for pr in profiles]
+                    if C.ObjectCollection.cast(profiles)
+                    else [profiles]
+                )
+                edits = []
+                for change in item["circles"]:
+                    pr = refs[change["profile"]]
+                    geom = pr.profileLoops.item(0).profileCurves.item(0).sketchEntity
+                    require(
+                        F.SketchCircle.cast(geom)
+                        and abs(geom.radius * 10 - change["old"]) < 1e-5,
+                        "円の対応が異なります。",
+                    )
+                    edits.append((geom, change["radius"]))
+                for geom, radius in edits:
+                    geom.radius = radius / 10
+                    require(
+                        abs(geom.radius * 10 - radius) < 1e-5,
+                        "円の寸法が拘束されています。",
+                    )
+                d.timeline.moveToEnd()
+            if item.get("depth") is not None:
+                m = d.allParameters.itemByName(item["distance"])
+                require(
+                    m and m.unit == "mm" and abs(m.value * 10 - item["old"]) < 1e-5,
+                    "押し出し寸法が異なります。",
+                )
+                m.value = item["depth"] / 10
+        if changes["cuts"]:
+            require(d.computeAll(), "Fusion 再計算失敗")
+        for v in changes.get("offsets", []):
+            j = require(r.joints.itemByName(v["name"]), "ジョイントがありません。")
+            require(
+                motion_info(j)[0] == "rigid"
+                and not j.offset.dependencyParameters.count,
+                "式付きの位置は変更できません。",
+            )
+            j.offset.value += v["delta"] / 10
+        for v in changes["motion"]:
+            occ = r.allOccurrences.itemByName(v["path"]) if v.get("path") else None
+            require(not v.get("path") or occ, "部品を特定できません。")
+            j = require(
+                getattr(occ.component if occ else r, v["group"]).itemByName(v["name"]),
+                "対象ジョイントがありません。",
+            )
+            require(motion_info(j)[0] == v["type"], "ジョイント形式が異なります。")
+            set_limits(j, v["limits"])
+            for x in v["values"]:
+                setattr(j.jointMotion, x["prop"] + "Value", x["target"] / x["factor"])
+            if d.snapshots.hasPendingSnapshot:
+                d.snapshots.add()
+        for v in changes.get("names", []):
+            j = require(
+                getattr(r, v["group"]).itemByName(v["old"]), "ジョイントがありません。"
+            )
+            j.name = v["new"]
+        if changes["motion"] or changes["cuts"]:
+            require(d.computeAll(), "ジョイント再計算失敗")
+        if changes.get("offsets"):
+            occs = list(r.allOccurrences)
+            targets = []
+            for o in occs:
+                m = C.Matrix3D.create()
+                for k, v in enumerate(changes["poses"][o.fullPathName]):
+                    m.setCell(k // 4, k % 4, v / 10 if k % 4 == 3 else v)
+                targets.append(m)
+            require(
+                r.transformOccurrences(occs, targets, False),
+                "配置の再計算に失敗しました。",
+            )
+            if d.snapshots.hasPendingSnapshot:
+                d.snapshots.add()
+        dump(build / "applied.json", native_read(d))
+        for attr in r.attributes.itemsByGroup("SolidCraftLink"):
+            attr.deleteMe()
+        if p.get("embed"):
+            embed(r, build / "source.sc")
+        export(d, build / "design.f3d", True)
+    finally:
+        doc.close(False)
+    doc = load_archive(app, build / "design.f3d")
+    try:
+        d = design(doc)
+        dump(build / "returned.json", native_read(d))
+        if p.get("embed"):
+            require(extract(d.rootComponent, build), "SC 未検出")
+        return stats(d)
+    finally:
+        doc.close(False)
+
+
+def survey(app, folder, p):
+    f = app.data.findFileById(p["version"])
+    require(f and f.versionId == p["version"], "版が一致しません。")
+    prior = list(app.documents)
+    doc = require(app.documents.open(f, False), "読み込み失敗")
+    try:
+        require(
+            not doc.isModified and doc.dataFile.versionId == p["version"],
+            "未保存または異なる版です。",
+        )
+        d = design(doc)
+        a = audit(d)
+        dump(folder / "original.json", a)
+        r = d.rootComponent
+        rows = []
+        links = []
+        for o in r.allOccurrences:
+            if o.isReferencedComponent:
+                dr = safe_attr(o, "documentReference")
+                dr = dr or safe_attr(safe_attr(o, "nativeObject"), "documentReference")
+                df = safe_attr(dr, "dataFile")
+                if df:
+                    links.append([o.fullPathName, df.name, df.versionId])
+        dump(folder / "links.json", links)
+        for c in [r, *[x for x in d.allComponents if x != r]]:
+            fs = []
+            for v in c.features:
+                typ = v.objectType.split("::")[-1]
+                fs.append(
+                    [
+                        typ,
+                        safe_attr(v, "name"),
+                        safe_attr(safe_attr(v, "timelineObject"), "index"),
+                    ]
+                )
+            if fs or c.sketches.count:
+                rows.append(
+                    dict(
+                        name=c.name,
+                        id=c.id,
+                        features=fs,
+                        sketches=c.sketches.count,
+                        bodies=c.bRepBodies.count,
+                    )
+                )
+        dump(folder / "structure.json", rows)
+        dump(folder / "dimensions.json", dimensions(d))
+        return dict(
+            name=f.name,
+            version=f.versionId,
+            revision=f.versionNumber,
+            stats=a["stats"],
+            native=not doc.documentReferences.count,
+            linked=doc.documentReferences.count,
+        )
+    finally:
+        if doc not in prior and not doc.isVisible and not doc.isModified:
+            doc.close(False)
+
+
+def cover_joint(comp):
+    hits = [
+        j
+        for j in comp.joints
+        if safe_attr(safe_attr(j, "occurrenceOne"), "name") == "カバー２:1"
+        and safe_attr(safe_attr(j, "occurrenceTwo"), "name") == "SK-HFSP5-2020-500 v1:1"
+    ]
+    require(len(hits) == 1, "カバー２とフレームのジョイントを特定できません。")
+    return hits[0]
+
+
+def inspect_copy(app, folder, p):
+    f = require(app.data.findFileById(p["version"]), "元の版が見つかりません。")
+    require(f.versionId == p["version"], "異なる版")
+    children = []
+    doc = app.documents.add(C.DocumentTypes.FusionDesignDocumentType)
+    try:
+        d = design(doc)
+        r = d.rootComponent
+        occ = insert_copy(app, r, f, False, children)
+        expand(d)
+        comp = occ.component
+        a = audit(d)
+        dump(folder / "insert-audit.json", a)
+        params = dimensions(d)
+        dump(folder / "insert-dims.json", params)
+        links = [
+            [x.dataFile.name, x.dataFile.versionId] for x in doc.documentReferences
+        ]
+        j = cover_joint(comp)
+        result = dict(
+            occ=occ.name,
+            stats=a["stats"],
+            refs=links,
+            rootBodies=comp.bRepBodies.count,
+            joints=comp.joints.count,
+            frame=j.geometryOneTransform.asArray() if j else [],
+            offset=j.offset.value if j else None,
+            extrudes=[
+                (
+                    e.name,
+                    e.extentOne.distance.name,
+                    e.extentOne.distance.value,
+                    e.operation,
+                )
+                for e in comp.features.extrudeFeatures
+            ],
+        )
+        dump(folder / "insert-test.json", result)
+        return result
+    finally:
+        doc.close(False)
+        close_dependencies(app, children)
+
+
+def unique_context(d):
+    import collections
+
+    r = d.rootComponent
+    dirs = {}
+    by_id = {}
+    dupes = []
+    counts = collections.Counter()
+    for o in r.allOccurrences:
+        path = o.fullPathName
+        counts[path] += 1
+        key = path if counts[path] == 1 else path + " [%d]" % counts[path]
+        if key != path:
+            dupes.append(path)
+        dirs[key] = o
+        by_id[(path, o.component.id)] = key
+
+    def key(o):
+        if not o:
+            return None
+        return by_id.get((o.fullPathName, o.component.id), o.fullPathName)
+
+    a = audit(d)
+    for x, j in zip(a["joints"], [*r.allJoints, *r.allAsBuiltJoints]):
+        for edge, attr in [("a", "occurrenceTwo"), ("b", "occurrenceOne")]:
+            if x[edge] in dupes:
+                x[edge] = require(key(safe_attr(j, attr)), "同名部品の接続先が不明")
+    for x, g in zip(a["groups"], r.allRigidGroups):
+        x["members"] = sorted(key(o) for o in g.occurrences)
+    a["occ"] = {k: [o.component.bRepBodies.count, matrix(o)] for k, o in dirs.items()}
+    return a, dirs
+
+
+def resolve_occ(app, folder, p):
+    f = app.data.findFileById(p["version"])
+    prior = list(app.documents)
+    doc = app.documents.open(f, False)
+    import os
+
+    children = (
+        [x for x in app.documents if x not in prior and x != doc]
+        if os.getenv("SOLIDCRAFT_LINK_SESSION")
+        else []
+    )
+    try:
+        require(
+            doc and doc.dataFile.versionId == p["version"] and not doc.isModified,
+            "別版です。",
+        )
+        d = design(doc)
+        a, dirs = unique_context(d)
+        if p.get("four"):
+            r = d.rootComponent
+            dump(folder / "dimensions.json", dimensions(d))
+            dump(
+                folder / "poses.json",
+                [[key, matrix(occ), occ.component.id] for key, occ in dirs.items()],
+            )
+            dump(
+                folder / "rootBodies.json",
+                [
+                    dict(
+                        name=b.name,
+                        volume=b.volume * 1000,
+                        box=[
+                            v.asArray()
+                            for v in (
+                                b.preciseBoundingBox.minPoint,
+                                b.preciseBoundingBox.maxPoint,
+                            )
+                        ],
+                        faces=b.faces.count,
+                        edges=b.edges.count,
+                    )
+                    for b in r.bRepBodies
+                ],
+            )
+            j = cover_joint(r)
+            dump(
+                folder / "joint.json",
+                dict(
+                    name=j.name,
+                    frame=j.geometryOneTransform.asArray(),
+                    offset=j.offset.value,
+                    index=j.timelineObject.index,
+                ),
+            )
+        dump(folder / "resolved.json", a)
+        return a["stats"]
+    finally:
+        if doc and doc not in prior and not doc.isVisible and not doc.isModified:
+            doc.close(False)
+        close_dependencies(app, children)
+
+
+def cut_pattern(comp, v):
+    cx, cy = -100.0, 200.0
+    z = -102.0
+    diam, count, pitch, depth = (
+        v["SweepDiameter"],
+        int(v["PatternCount"]),
+        v["PitchRadius"],
+        v["SweepLength"],
+    )
+    prof = sketch_at(comp, z)
+    prof.name = "SC_Profile"
+    x = cx + pitch
+    circle = prof.sketchCurves.sketchCircles.addByCenterRadius(
+        point([x, cy, 0]), diam / 20
+    )
+    prof.sketchDimensions.addDiameterDimension(circle, point([x + 12, cy + 12, 0]))
+    path = comp.sketches.add(comp.xYConstructionPlane)
+    path.name = "SC_Path"
+    lines = path.sketchCurves.sketchLines
+    axis = lines.addByTwoPoints(point([cx, cy, z]), point([cx, cy, z - depth]))
+    axis.isConstruction = True
+    edge = lines.addByTwoPoints(point([x, cy, z]), point([x, cy, z - depth]))
+    sweeps = comp.features.sweepFeatures
+    inp = sweeps.createInput(
+        prof.profiles.item(0),
+        comp.features.createPath(edge, False),
+        F.FeatureOperations.CutFeatureOperation,
+    )
+    inp.participantBodies = [comp.bRepBodies.item(0)]
+    sw = require(sweeps.add(inp), "スイープ失敗")
+    sw.name = "SC_Sweep"
+    path.isLightBulbOn = prof.isLightBulbOn = False
+    if count == 1:
+        return
+    items = C.ObjectCollection.create()
+    items.add(sw)
+    patterns = comp.features.circularPatternFeatures
+    inp = patterns.createInput(items, axis)
+    inp.quantity = C.ValueInput.createByReal(count)
+    inp.totalAngle = C.ValueInput.createByString("360 deg")
+    inp.isSymmetric = False
+    pattern = require(patterns.add(inp), "円形パターン失敗")
+    pattern.name = "SC_Circular"
+    path.isLightBulbOn = prof.isLightBulbOn = False
+    require(
+        sw.healthState == 0 and pattern.healthState == 0, "追加履歴に警告があります。"
+    )
+
+
+def capture_four(folder, path, dirs, prefix):
+    # Rebuild only local child shapes. Never tessellate over the editable floor.
+    original = json.loads((folder / "mesh-index.json").read_text(encoding="utf8"))
+    candidates = json.loads((folder / "structure.json").read_text(encoding="utf8"))
+    if isinstance(candidates, dict):
+        # Inserted snapshots have different component IDs. Match by instance path.
+        candidates = []
+        seen = set()
+        for item in original["nodes"]:
+            if item["type"] in seen:
+                continue
+            seen.add(item["type"])
+            comp = dirs[prefix + item["key"]].component
+            features = [
+                [
+                    v.objectType.split("::")[-1],
+                    v.name,
+                    safe_attr(safe_attr(v, "timelineObject"), "index", -1),
+                ]
+                for v in comp.features
+            ]
+            candidates.append(dict(id=item["type"], features=features))
+    ids = {
+        c["id"]
+        for c in candidates
+        if any(
+            x[0] in ("ExtrudeFeature", "FilletFeature") and (x[2] or -1) >= 1436
+            for x in c["features"]
+        )
+    }
+    rows = {}
+    sub = path / "meshes"
+    sub.mkdir(exist_ok=False)
+    for item in original["nodes"]:
+        uid = item["type"]
+        if uid not in ids or uid in rows:
+            continue
+        o = dirs[prefix + item["key"]]
+        require(
+            o.component.name == item["name"], "部品定義が異なります。" + item["key"]
+        )
+        rows[uid] = component_mesh(o.component, sub, True)
+        require(len(rows[uid]) == len(original["items"][uid]), "ボディ数が異なります。")
+    dump(path / "updated.json", rows)
+
+
+def four_restore(r, dirs, prefix, changes, override=False):
+    occs = []
+    poses = []
+    for path, t in changes.items():
+        o = require(dirs.get(prefix + path), "配置 ID 不明 " + path)
+        m = C.Matrix3D.create()
+        for i, v in enumerate(t):
+            m.setCell(i // 4, i % 4, v / 10 if i % 4 == 3 else v)
+        occs.append(o)
+        poses.append(m)
+    require(
+        r.transformOccurrences(occs, poses, override),
+        "拘束下での位置復元に失敗しました。",
+    )
+
+
+def four_record(d, comp, doc, folder, tag, driven=False):
+    a, dirs = unique_context(d)
+    a["driven"] = driven
+    a["references"] = sorted(x.dataFile.versionId for x in doc.documentReferences)
+    b = comp.bRepBodies.item(0)
+    a["plate"] = dict(
+        volume=b.volume * 1000,
+        thickness=comp.features.extrudeFeatures.item(0).extentOne.distance.value * 10,
+        offset=cover_joint(comp).offset.value * 10,
+        faces=b.faces.count,
+        holes=sorted(
+            [v.radius * 20 for face in b.faces if (v := C.Cylinder.cast(face.geometry))]
+        ),
+        pattern=comp.features.circularPatternFeatures.count,
+        sweep=comp.features.sweepFeatures.count,
+    )
+    a["dimensions"] = dimensions(d)
+    a["plate"]["centers"] = [
+        list(v.origin.asArray())[:2]
+        for face in b.faces
+        if (v := C.Cylinder.cast(face.geometry))
+    ]
+    a["plate"]["length"] = (
+        comp.sketches.itemByName("SC_Path").sketchCurves.sketchLines.item(1).length * 10
+        if a["plate"]["sweep"]
+        else 0
+    )
+    dump(folder / (tag + ".json"), a)
+    return a["stats"]
+
+
+def replay_four(app, folder, p):
+    path = folder / pick_id(p["build"])
+    job = json.loads((path / "edit.json").read_text(encoding="utf8"))
+    f = require(app.data.findFileById(job["version"]), "対象が見つかりません。")
+    require(f.versionId == job["version"], "バージョン不一致")
+    children = []
+    doc = app.documents.add(C.DocumentTypes.FusionDesignDocumentType)
+    retain = False
+    try:
+        d = design(doc)
+        r = d.rootComponent
+        # Fusion may resolve addByInsert to today's revision, even for a version URN.
+        pin = f.versionNumber != f.latestVersionNumber
+        occ = insert_copy(app, r, f, pin, children)
+        if pin:
+            require(
+                not doc.isSaved and occ.isReferencedComponent,
+                "版指定の挿入に失敗しました。",
+            )
+            if occ.documentReference.dataFile.versionId != job["version"]:
+                occ.documentReference.version = f.versionNumber
+            occ = r.occurrences.item(0)
+            require(
+                occ.documentReference.dataFile.versionId == job["version"],
+                "指定した版を固定できません。",
+            )
+            require(occ.breakLink(), "指定版を作業用コピーにできません。")
+            occ = r.occurrences.item(0)
+        require(
+            not doc.isSaved and not occ.isReferencedComponent,
+            "作業用コピーを作成できません。",
+        )
+        expand(d)
+        comp = occ.component
+        prefix = occ.fullPathName + "+"
+        values = job["values"]
+        a, dirs = unique_context(d)
+        dump(path / "before.json", a)
+        require(len(dirs) == len(job["poses"]) + 1, "部品数が不一致")
+        ex = comp.features.extrudeFeatures.item(0)
+        require(
+            ex.extentOne.distance.name == "d102"
+            and comp.bRepBodies.item(0).name == "yuka",
+            "床板が異なります。",
+        )
+        allowed = {
+            x["name"]: x
+            for x in json.loads((folder / "dimensions.json").read_text(encoding="utf8"))
+        }
+        for name, target in job.get("dimensions", {}).items():
+            source = allowed[name]
+            param = require(d.allParameters.itemByName(name), "パラメータなし " + name)
+            obj = param.createdBy
+            require(
+                obj.objectType == source["type"]
+                and obj.timelineObject.index == source["index"] + 1
+                and param.role == source["role"]
+                and abs(param.value - source["value"]) < 1e-7
+                and param.unit == source["unit"]
+                and obj.objectType.split("::")[-1]
+                in ("ExtrudeFeature", "Sketch", "FilletFeature", "ConstructionPlane"),
+                "異なる寸法 " + name,
+            )
+            param.value = target
+        ex.extentOne.distance.value = -values["DeckThickness"] / 10
+        j = cover_joint(comp)
+        j.offset.value = job["offset"] / 10
+        count = job.get("holes", values["PatternCount"])
+        if count:
+            cut_pattern(comp, dict(values, PatternCount=count))
+        # Referenced mechanisms stay at their pinned pose during the shape solve.
+        pose_targets = dict(job["poses"])
+        pose_targets.update(job.get("fixed_poses", {}))
+        four_restore(r, dirs, prefix, pose_targets)
+        for i in range(3):
+            changes = {
+                k: t
+                for k, t in pose_targets.items()
+                if any(abs(u - v) > 1e-5 for u, v in zip(t, matrix(dirs[prefix + k])))
+            }
+            dump(path / ("err%d.json" % i), list(changes))
+            if not changes:
+                break
+            four_restore(r, dirs, prefix, changes, True)
+        if d.snapshots.hasPendingSnapshot:
+            d.snapshots.add()
+        if job.get("slides"):
+            ref = json.loads((folder / "cloud-audit.json").read_text(encoding="utf8"))
+            proxies = {
+                endpoint(j, "occurrenceOne"): j
+                for j in r.allJoints
+                if safe_attr(safe_attr(j, "jointMotion"), "slideDirectionVector")
+            }
+            for index, delta in job["slides"].items():
+                src = ref["joints"][int(index)]
+                joint = proxies[prefix + src["b"]]
+                require(
+                    not doc.isSaved
+                    and joint.assemblyContext
+                    and endpoint(joint, "occurrenceTwo") == prefix + src["a"],
+                    "スライダの参照先が異なります。",
+                )
+                joint.jointMotion.slideValue = (src["values"][0]["base"] + delta) / 10
+            if d.snapshots.hasPendingSnapshot:
+                d.snapshots.add()
+        result = four_record(d, comp, doc, path, "linked", bool(job.get("slides")))
+        if p.get("collect"):
+            return collect_breps(d, doc, path, dirs, prefix)
+        if p.get("capture"):
+            capture_four(folder, path, dirs, prefix)
+        if p.get("preview"):
+            retain = True
+        return result
+    finally:
+        if not retain:
+            doc.close(False)
+            close_dependencies(app, children)
+
+
+def panel_four(app, folder, p):
+    path = folder / pick_id(p["build"])
+    job = json.loads((path / "edit.json").read_text(encoding="utf8"))
+    lo, hi = json.loads((folder / "rootBodies.json").read_text(encoding="utf8"))[0][
+        "box"
+    ]
+    values = job["values"]
+    count = job.get("holes", values["PatternCount"])
+    doc = app.documents.add(C.DocumentTypes.FusionDesignDocumentType)
+    try:
+        d = design(doc)
+        r = d.rootComponent
+        d.designType = F.DesignTypes.ParametricDesignType
+        s = sketch_at(r, hi[2] * 10)
+        s.name = "yuka"
+        s.sketchCurves.sketchLines.addTwoPointRectangle(
+            point([lo[0] * 10, lo[1] * 10, 0]), point([hi[0] * 10, hi[1] * 10, 0])
+        )
+        ex = r.features.extrudeFeatures.addSimple(
+            s.profiles.item(0),
+            val(-values["DeckThickness"]),
+            F.FeatureOperations.NewBodyFeatureOperation,
+        )
+        ex.name = "yuka"
+        r.bRepBodies.item(0).name = "yuka"
+        if count:
+            cut_pattern(r, dict(values, PatternCount=count))
+        export(d, path / "floor.f3d", True)
+    finally:
+        doc.close(False)
+    probe = load_archive(app, path / "floor.f3d")
+    try:
+        d = design(probe)
+        expand(d)
+        r = d.rootComponent
+        b = r.bRepBodies.item(0)
+        result = audit(d)
+        holes = [
+            v.radius * 20 for face in b.faces if (v := C.Cylinder.cast(face.geometry))
+        ]
+        require(
+            len(holes) == count
+            and all(abs(x - values["SweepDiameter"]) < 1e-6 for x in holes)
+            and abs(b.volume * 1000 - job["volume"]) < 0.01
+            and abs(
+                r.features.extrudeFeatures.item(0).extentOne.distance.value * 10
+                + values["DeckThickness"]
+            )
+            < 1e-6
+            and all(h[3] == 0 for h in result["history"]),
+            "床板の形状または履歴が異なります。",
+        )
+        result.update(holes=holes, volume=b.volume * 1000)
+        dump(path / "floor.json", result)
+        return result["stats"]
+    finally:
+        probe.close(False)
+
+
+def collect_breps(d, doc, path, dirs, prefix):
+    require(not doc.isSaved, "未保存のコピーが必要です。")
+    mgr = F.TemporaryBRepManager.get()
+    parts = {}
+    tree = {}
+    for key, o in dirs.items():
+        if not key.startswith(prefix):
+            continue
+        k = key[len(prefix) :]
+        c = o.component
+        if c.id not in parts:
+            bodies = []
+            for i, body in enumerate(c.bRepBodies):
+                fn = "solid%04d-%03d.smt" % (len(parts), i)
+                require(mgr.exportToFile([body], str(path / fn)), c.name)
+                volume = safe_attr(body, "volume")
+                bodies.append(
+                    [
+                        body.name,
+                        volume * 1000 if volume is not None else None,
+                        fn,
+                        body.faces.count,
+                        body.edges.count,
+                    ]
+                )
+            parts[c.id] = dict(
+                name=c.name, bodies=bodies, leaf=capture_leaf(d, c, path, len(parts))
+            )
+        tree[k] = c.id
+    require(len(tree) == len(dirs) - 1, "部品数が異なります。")
+    dump(path / "wheel.json", dict(tree=tree, parts=parts))
+    return dict(definitions=len(parts), placements=len(tree))
+
+
+def wheel_matrix(pose, base=None):
+    m = C.Matrix3D.create()
+    if base is None:
+        base = [1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1, 0]
+    for i in range(3):
+        for j in range(4):
+            local = sum(
+                base[4 * k + i] * (pose[4 * k + j] - (base[4 * k + 3] if j == 3 else 0))
+                for k in range(3)
+            )
+            m.setCell(i, j, local / 10 if j == 3 else local)
+    return m
+
+
+def build_wheels(app, folder, p):
+    path = folder / pick_id(p["build"])
+    out = path / pick_id(p["run"])
+    model = json.loads((path / "wheel.json").read_text(encoding="utf8"))
+    ref = json.loads((folder / "cloud-audit.json").read_text(encoding="utf8"))
+    job = json.loads((path / "edit.json").read_text(encoding="utf8"))
+    poses = job["poses"]
+    tree = model["tree"]
+    mgr = F.TemporaryBRepManager.get()
+    doc, d = blank(app)
+    try:
+        r = d.rootComponent
+        nodes = {}
+        ids = {}
+        mapping = {}
+        parents = {k.rpartition("+")[0] for k in tree}
+        deferred = []
+        for k in sorted(tree, key=lambda x: x.count("+")):
+            parent = k.rpartition("+")[0]
+            c = nodes[parent].component if parent else r
+            mat = wheel_matrix(poses[k], poses.get(parent))
+            rec = model["parts"][tree[k]]
+            if k not in parents and (rec.get("leaf") or {}).get("archive"):
+                deferred.append(k)
+                continue
+            group = (parent, tree[k])
+            if k not in parents and group in ids:
+                node = c.occurrences.addExistingComponent(ids[group], mat)
+            else:
+                node = c.occurrences.addNewComponent(mat)
+                dest = node.component
+                dest.name = rec["name"]
+                if k not in parents:
+                    ids[group] = dest
+                for label, vol, filename, faces, edges in rec["bodies"]:
+                    bodies = mgr.createFromFile(str(path / filename))
+                    require(bodies.count == 1, k)
+                    new = dest.bRepBodies.add(bodies.item(0))
+                    new.name = label
+                    volume = safe_attr(new, "volume")
+                    if vol is None or volume is None:
+                        require(
+                            new.faces.count == faces and new.edges.count == edges,
+                            "トポロジー差 " + k,
+                        )
+                    else:
+                        require(
+                            abs(volume * 1000 - vol) < max(0.01, abs(vol) * 1e-5),
+                            "体積差 " + k,
+                        )
+            if len(mapping) % 100 == 0:
+                dump(out / "progress.json", len(mapping))
+            nodes[k] = node.createForAssemblyContext(nodes[parent]) if parent else node
+            mapping[k] = nodes[k].fullPathName
+        require(
+            len(set(mapping.values())) + len(deferred) == len(tree),
+            "同名部品を識別できません。",
+        )
+        dump(out / "map.json", mapping)
+        for depth in range(1, 7):
+            delta = {k: poses[k] for k in nodes if k.count("+") == depth}
+            if delta:
+                four_restore(r, nodes, "", delta, True)
+        dump(
+            out / "direct.json",
+            dict(
+                occ={
+                    o.fullPathName: [o.component.bRepBodies.count, matrix(o)]
+                    for o in r.allOccurrences
+                },
+                groups=[],
+                joints=[],
+                stats={},
+            ),
+        )
+        d.designType = F.DesignTypes.ParametricDesignType
+        r = d.rootComponent
+        if deferred:
+            insert_leaves(app, d, path, model, poses, mapping, deferred, out)
+        actual = {x.fullPathName: x for x in r.allOccurrences}
+        occs = {k: actual[key] for k, key in mapping.items()}
+        moved = {
+            k: poses[k]
+            for k, o in occs.items()
+            if max(abs(a - b) for a, b in zip(matrix(o), poses[k])) > 1e-5
+        }
+        dump(out / "moved.json", list(moved))
+        for depth in range(0, 7):
+            delta = {k: poses[k] for k, o in occs.items() if k.count("+") == depth}
+            if delta:
+                four_restore(r, occs, "", delta, True)
+        for iteration in range(4):
+            mismatch = {
+                k: poses[k]
+                for k, o in occs.items()
+                if max(abs(a - b) for a, b in zip(matrix(o), poses[k])) > 1e-5
+            }
+            dump(out / ("res%d.json" % iteration), list(mismatch))
+            if not mismatch:
+                break
+            four_restore(r, occs, "", mismatch, True)
+        if d.snapshots.hasPendingSnapshot:
+            d.snapshots.add()
+        lo, hi = json.loads((folder / "rootBodies.json").read_text(encoding="utf8"))[0][
+            "box"
+        ]
+        values = job["values"]
+        count = job.get("holes", values["PatternCount"])
+        s = sketch_at(r, hi[2] * 10)
+        s.name = "yuka"
+        s.sketchCurves.sketchLines.addTwoPointRectangle(
+            point([lo[0] * 10, lo[1] * 10, 0]), point([hi[0] * 10, hi[1] * 10, 0])
+        )
+        ex = r.features.extrudeFeatures.addSimple(
+            s.profiles.item(0),
+            val(-values["DeckThickness"]),
+            F.FeatureOperations.NewBodyFeatureOperation,
+        )
+        ex.name = "yuka"
+        r.bRepBodies.item(0).name = "yuka"
+        if count:
+            cut_pattern(r, dict(values, PatternCount=count))
+        if job.get("carriers"):
+            for i in (6, 50):
+                guide = occs[ref["joints"][i]["a"]]
+                guide.nativeObject.isGroundToParent = True
+                require(guide.isGroundToParent, "親部品への固定に失敗しました。")
+        if p.get("checkpoint"):
+            # Exercise the native archive writer and verify the part set before
+            # paying the cost of rebuilding the joint timeline on v41.
+            export(d, out / "before-joints.f3d", True)
+            probe = load_archive(app, out / "before-joints.f3d")
+            try:
+                current = stats(design(probe))
+                dump(out / "checkpoint.json", current)
+                require(
+                    current["occurrences"] == len(tree)
+                    and current["bodies"] == ref["stats"]["bodies"],
+                    "ジョイント構築前のアセンブリが一致しません。",
+                )
+            finally:
+                probe.close(False)
+            doc.activate()
+        dump(out / "prejoints.json", audit(d))
+        for i, j in enumerate(ref["joints"]):
+            if not j["a"] in tree or not j["b"] in tree:
+                continue
+            limits = [
+                [
+                    x - u["base"] - job.get("slides", {}).get(str(i), 0)
+                    if x is not None
+                    else None
+                    for x in u["limits"]
+                ]
+                for u in j["values"]
+            ]
+            make_joint(
+                r,
+                occs,
+                dict(j, limits=limits, name="SC%03d " % i + j["name"], curve_axis=True),
+            )
+        for i, g in enumerate(ref["groups"]):
+            if not g["members"][0] in tree:
+                continue
+            items = C.ObjectCollection.create()
+            for key in g["members"]:
+                items.add(occs[key])
+            group = require(
+                r.rigidGroups.add(items, False), "剛性グループ " + g["name"]
+            )
+            group.name = "SC%03d " % i + g["name"]
+        expand(d)
+        if p.get("embed"):
+            embed(r, out / "source.sc")
+        import base64, zlib
+
+        record = dict(
+            history=ref["history"],
+            jointSource=ref["joints"],
+            mapping=mapping,
+            values=job["values"],
+            offset=job["offset"],
+            dimensions=job.get("dimensions", {}),
+            slides=job.get("slides", {}),
+            local=job.get("local", {}),
+            originalVersion=job["version"],
+            external=json.loads((folder / "ref.json").read_text(encoding="utf8"))[
+                "children"
+            ],
+            carrier=job.get("carriers", False),
+        )
+        compacted = base64.b64encode(
+            zlib.compress(json.dumps(record, ensure_ascii=False).encode("utf8"))
+        ).decode("ascii")
+        require(
+            r.attributes.add("SolidCraftLink", "OriginalHistory", compacted),
+            "元履歴の格納エラー",
+        )
+        native_parameters(d, mapping, job.get("local", {}), True)
+        stabilize(d, mapping, poses, out, ref, job.get("carriers", False))
+        dump(out / "expected-history.json", compacted)
+        full_record(d, out, "wheels")
+        export(d, out / "wheels.f3d", True)
+    finally:
+        doc.close(False)
+    doc = load_archive(app, out / "wheels.f3d")
+    try:
+        d = design(doc)
+        expand(d)
+        if p.get("embed"):
+            require(extract(d.rootComponent, out), "SC がありません。")
+        require(
+            d.rootComponent.attributes.itemByName(
+                "SolidCraftLink", "OriginalHistory"
+            ).value
+            == compacted,
+            "元の履歴に差異があります。",
+        )
+        dump(
+            out / "native-values.json",
+            native_parameters(d, mapping, job.get("local", {}), False),
+        )
+        a = full_record(d, out, "reopened")
+        return a["stats"]
+    finally:
+        doc.close(False)
+
+
+def full_record(d, out, tag):
+    r = d.rootComponent
+    a = audit(d)
+    b = r.bRepBodies.item(0)
+    a["floor"] = dict(
+        volume=b.volume * 1000,
+        holes=[
+            v.radius * 20 for face in b.faces if (v := C.Cylinder.cast(face.geometry))
+        ],
+        depth=r.features.extrudeFeatures.item(0).extentOne.distance.value * 10,
+        sweep=r.features.sweepFeatures.count,
+        pattern=r.features.circularPatternFeatures.count,
+    )
+    a["floor"]["centers"] = [
+        [x * 10 for x in v.origin.asArray()[:2]]
+        for face in b.faces
+        if (v := C.Cylinder.cast(face.geometry))
+    ]
+    a["floor"]["length"] = (
+        r.sketches.itemByName("SC_Path").sketchCurves.sketchLines.item(1).length * 10
+        if a["floor"]["sweep"]
+        else 0
+    )
+    a["refs"] = d.parentDocument.documentReferences.count
+    if tag == "reopened":
+        metrics = {}
+        shapes = {}
+        native = {}
+        anchored = []
+        for occurrence in r.allOccurrences:
+            c = occurrence.component
+            if c.id not in metrics:
+                rows = []
+                for body in c.bRepBodies:
+                    v = safe_attr(body, "volume")
+                    rows.append(
+                        [
+                            v * 1000 if v is not None else None,
+                            body.faces.count,
+                            body.edges.count,
+                        ]
+                    )
+                metrics[c.id] = rows
+            if c.features.extrudeFeatures.count or c.sketches.count:
+                native[occurrence.fullPathName] = dict(
+                    features=[x.objectType.split("::")[-1] for x in c.features],
+                    sketches=c.sketches.count,
+                )
+            if occurrence.isGroundToParent:
+                anchored.append(occurrence.fullPathName)
+            shapes[occurrence.fullPathName] = metrics[c.id]
+        a["shapes"] = shapes
+        a["native"] = native
+        a["anchored"] = anchored
+    dump(out / (tag + ".json"), a)
+    return a
+
+
+def capture_leaf(d, c, path, number):
+    # Preserve native single-part timelines when this export is supported.
+    if not c.bRepBodies.count or c.occurrences.count:
+        return None
+    features = [
+        f.objectType.split("::")[-1]
+        for f in c.features
+        if not f.objectType.endswith("BaseFeature")
+    ]
+    if not features and not c.sketches.count:
+        return None
+    name = "leaf%04d.f3d" % number
+    row = dict(features=features, sketches=c.sketches.count)
+    try:
+        opt = d.exportManager.createFusionArchiveExportOptions(str(path / name), c)
+        row["exportStatus"] = d.exportManager.execute(opt)
+        require((path / name).is_file() and (path / name).stat().st_size > 0, "export")
+        row["archive"] = name
+    except Exception as e:
+        row["error"] = str(e)[:120]
+    return row
+
+
+def repair_projection(part):
+    # An isolated copy has no external edge to project. Only detach the
+    # missing projection of the known one-sketch plate, never a source design.
+    if (
+        part.name.split(" (")[0] != "オドメトリホイール＿取り付けプレート2"
+        or part.sketches.count != 1
+    ):
+        return
+    sk = part.sketches.item(0)
+    if sk.healthState != 1:
+        return
+    message = sk.errorOrWarningMessage
+    require("project" in message.lower() or "投影" in message, message)
+    for entity in list(sk.sketchCurves) + list(sk.sketchPoints):
+        if entity.isValid and entity.isReference:
+            entity.isReference = False
+    sk.redefine(sk.referencePlane)
+    require(sk.healthState == 0, "取り付けプレートの投影を復元できません。")
+
+
+def insert_leaves(app, d, path, model, poses, names, keys, out):
+    """Insert history-bearing parts only after conversion to parametric design."""
+    im = app.importManager
+    r = d.rootComponent
+    by_name = {o.fullPathName: o for o in r.allOccurrences}
+    components = {}
+    inserted = {}
+    for key in keys:
+        parent = key.rpartition("+")[0]
+        c = by_name[names[parent]].component if parent else r
+        uid = model["tree"][key]
+        record = model["parts"][uid]
+        filename = record["leaf"]["archive"]
+        if uid not in components:
+            old = c.occurrences.count
+            im.importToTarget2(
+                im.createFusionArchiveImportOptions(str(path / filename)), c
+            )
+            require(c.occurrences.count == old + 1, "部品の履歴の取り込みに失敗 " + key)
+            node = c.occurrences.item(old)
+            part = node.component
+            part.name = record["name"]
+            repair_projection(part)
+            components[uid] = part
+        else:
+            part = components[uid]
+            node = c.occurrences.addExistingComponent(
+                part, wheel_matrix(poses[key], poses.get(parent))
+            )
+        require(
+            part.bRepBodies.count == len(record["bodies"]),
+            "部品のボディ数が異なります。" + key,
+        )
+        proxy = (
+            node.createForAssemblyContext(by_name[names[parent]]) if parent else node
+        )
+        names[key] = proxy.fullPathName
+        inserted[key] = dict(
+            archive=filename,
+            features=[x.objectType.split("::")[-1] for x in part.features],
+            sketches=part.sketches.count,
+        )
+        dump(out / "inserted.json", inserted)
+    expand(d)
+    require(
+        len(set(names.values())) == len(model["tree"]), "部品の名前が重複しました。"
+    )
+    dump(out / "map.json", names)
+
+
+def restore_guides(d, occs, guide_keys, poses, out):
+    # Changing the source occurrence also shifts subsequent copy/paste features.
+    # Visit each related placement in creation order before solving the joints.
+    rail_ids = {occs[key].component.id for key in guide_keys}
+    steps = {
+        o.nativeObject.timelineObject.index: key
+        for key, o in occs.items()
+        if o.component.id in rail_ids
+    }
+    timeline = d.timeline
+    report = {}
+    end = timeline.markerPosition
+    timeline.markerPosition = min(steps) + 1
+    require(timeline.markerPosition == min(steps) + 1, "レールの作成位置に戻れません。")
+    for _ in range(timeline.count + 1):
+        marker = timeline.markerPosition
+        if marker % 5 == 0 or marker == min(steps) + 1:
+            dump(
+                out / "stage.json",
+                "レールの位置を修正し、履歴を再計算中　%d / %d" % (marker, end),
+            )
+        if marker - 1 in steps:
+            key = steps[marker - 1]
+            current = timeline.item(marker - 1).entity
+            if current.isGroundToParent:
+                current.isGroundToParent = False
+            # Fusion expects world coordinates on write and returns local coordinates.
+            current.initialTransform = wheel_matrix(poses[key])
+            if key in guide_keys:
+                current.isGroundToParent = True
+            report[key] = dict(
+                index=marker - 1,
+                local=current.initialTransform.asArray(),
+                parentFixed=current.isGroundToParent,
+            )
+            dump(out / "guides.json", report)
+        if marker == timeline.count:
+            break
+        timeline.movetoNextStep()
+        if marker == timeline.markerPosition:
+            break
+    require(set(report) == set(steps.values()), "レールの配置履歴が不足しています。")
+
+
+def stabilize(d, names, poses, out, ref, carriers):
+    r = d.rootComponent
+    objects = {o.fullPathName: o for o in r.allOccurrences}
+    occs = {k: objects[name] for k, name in names.items()}
+
+    def wrong():
+        return {
+            k: poses[k]
+            for k, o in occs.items()
+            if max(abs(x - y) for x, y in zip(matrix(o), poses[k])) > 1e-5
+        }
+
+    guide_keys = {ref["joints"][i]["a"] for i in (6, 50)} if carriers else set()
+    # Restore accidental pins first. A change to a rail's initial position
+    # invalidates occurrence handles, and can also move other instances.
+    guides_restored = False
+    for attempt in range(5):
+        err = wrong()
+        if not err:
+            return
+        dump(out / ("check%d.json" % attempt), list(err))
+        if (
+            guide_keys.intersection(err)
+            and not guides_restored
+            and (attempt or guide_keys.issuperset(err))
+        ):
+            restore_guides(d, occs, guide_keys, poses, out)
+            guides_restored = True
+            r = d.rootComponent
+            objects = {o.fullPathName: o for o in r.allOccurrences}
+            require(
+                objects.keys() == set(names.values()),
+                "履歴を進めた後の部品構成が異なります。",
+            )
+            occs = {key: objects[name] for key, name in names.items()}
+            for key in guide_keys:
+                if not occs[key].isGroundToParent:
+                    occs[key].nativeObject.isGroundToParent = True
+            err = wrong()
+            dump(out / "post-guides.json", list(err))
+        for index, k in enumerate(err):
+            if index % 5 == 0:
+                dump(
+                    out / "stage.json",
+                    "親部品への自動固定を調整中　%d / %d 配置" % (index + 1, len(err)),
+                )
+            obj = occs[k]
+            if obj.isGroundToParent and k not in guide_keys:
+                native = obj.nativeObject or obj
+                native.isGroundToParent = False
+        dump(out / "stage.json", "再計算して部品の位置と向きを照合中…")
+        for depth in sorted({key.count("+") for key in err}):
+            delta = {
+                k: poses[k]
+                for k in err
+                if k.count("+") == depth and k not in guide_keys
+            }
+            if delta:
+                four_restore(r, occs, "", delta, True)
+        if d.snapshots.hasPendingSnapshot:
+            d.snapshots.add()
+        d.computeAll()
+    require(not wrong(), "配置が安定しません。")
+
+
+def native_parameters(d, mapping, changes, update, *, revision=None):
+    """An open cloud document is writable only for an explicitly bound revision."""
+    doc = d.parentDocument
+    require(
+        (not doc.isSaved or (revision and doc.dataFile.versionId == revision))
+        and not doc.documentReferences.count,
+        "独立した未保存文書が必要です。",
+    )
+    components = {o.fullPathName: o.component for o in d.rootComponent.allOccurrences}
+    seen = {}
+    for field, item in changes.items():
+        comp = components[mapping[item["path"]]]
+        candidates = [
+            p
+            for p in comp.modelParameters
+            if p.name.split("_")[0] == item["key"]
+            and p.role == item["role"]
+            and p.unit == item["unit"]
+        ]
+        require(len(candidates) == 1, "寸法の対応が不明です " + field)
+        p = candidates[0]
+        if update:
+            require(abs(p.value - item["base"]) < 1e-7, "元寸法が異なります " + field)
+            p.value = item["target"]
+        else:
+            require(
+                abs(p.value - item["target"]) < 1e-7,
+                "再読込で寸法が一致しません " + field,
+            )
+            seen[field] = p.value
+    if update and changes:
+        d.computeAll()
+    return seen
+
+
+def revise_assembly(app, folder, p):
+    path = folder / pick_id(p["build"])
+    out = path / pick_id(p["run"])
+    mapping = json.loads((out / "map.json").read_text(encoding="utf8"))
+    job = json.loads((path / "edit.json").read_text(encoding="utf8"))
+    changes = json.loads((out / "changes.json").read_text(encoding="utf8"))
+    doc = load_archive(app, out / "template.f3d")
+    try:
+        d = design(doc)
+        expand(d)
+        require(
+            not doc.isSaved and not doc.documentReferences.count,
+            "独立したコピーが必要です。",
+        )
+        for component in d.allComponents:
+            repair_projection(component)
+        previous = out / "prior-values.json"
+        prior = (
+            json.loads(previous.read_text(encoding="utf8")) if previous.exists() else {}
+        )
+        updates = {
+            name: dict(item, base=prior.get(name, item["base"]))
+            for name, item in changes.items()
+            if item["target"] != prior.get(name)
+        }
+        native_parameters(d, mapping, updates, True)
+        native_parameters(d, mapping, changes, False)
+        r = d.rootComponent
+        embed(r, out / "source.sc")
+        import base64, zlib
+
+        raw = r.attributes.itemByName("SolidCraftLink", "OriginalHistory").value
+        record = json.loads(zlib.decompress(base64.b64decode(raw)))
+        require(
+            record["originalVersion"] == job["version"]
+            and record["mapping"] == mapping,
+            "テンプレートの版か配置が異なります。",
+        )
+        record.update(dimensions=job["dimensions"], local=job.get("local", {}))
+        packed = base64.b64encode(
+            zlib.compress(json.dumps(record, ensure_ascii=False).encode("utf8"))
+        ).decode("ascii")
+        require(
+            r.attributes.add("SolidCraftLink", "OriginalHistory", packed),
+            "履歴を保存できません。",
+        )
+        dump(out / "expected-history.json", packed)
+        full_record(d, out, "wheels")
+        export(d, out / "wheels.f3d", True)
+    finally:
+        doc.close(False)
+    doc = load_archive(app, out / "wheels.f3d")
+    try:
+        d = design(doc)
+        expand(d)
+        require(extract(d.rootComponent, out), "SC がありません。")
+        require(
+            d.rootComponent.attributes.itemByName(
+                "SolidCraftLink", "OriginalHistory"
+            ).value
+            == packed,
+            "履歴に差異があります。",
+        )
+        dump(out / "native-values.json", native_parameters(d, mapping, changes, False))
+        return full_record(d, out, "reopened")["stats"]
+    finally:
+        doc.close(False)
+
+
+def solid_parts(app, folder, p):
+    path = folder / pick_id(p["build"])
+    model = json.loads((path / "wheel.json").read_text(encoding="utf8"))
+    out = path / "parts"
+    out.mkdir(exist_ok=True)
+    mgr = F.TemporaryBRepManager.get()
+    doc, d = blank(app)
+    errors = {}
+    try:
+        for i in p["rows"]:
+            row = list(model["parts"].values())[i]
+            bodies = row["bodies"]
+            if not bodies:
+                continue
+            file = out / ("%04d.step" % i)
+            if file.exists():
+                continue
+            try:
+                node = d.rootComponent.occurrences.addNewComponent(C.Matrix3D.create())
+                for name, vol, src, faces, edges in bodies:
+                    require(re.fullmatch("solid[0-9]+-[0-9]+[.]smt", src), "不正な入力")
+                    a = mgr.createFromFile(str(path / src))
+                    b = node.component.bRepBodies.add(a.item(0))
+                    b.name = name
+                temp = out / ("%04d.tmp.step" % i)
+                export(d, temp, False, node.component)
+                temp.rename(file)
+            except Exception as exc:
+                errors[str(i)] = str(exc)[:140]
+        return errors
+    finally:
+        doc.close(False)
+
+
+def reopen_candidate(app, folder, p):
+    path = folder / pick_id(p["build"])
+    out = path / pick_id(p["run"])
+
+    def get(name):
+        return json.loads((out / name).read_text(encoding="utf8"))
+
+    doc = load_archive(app, out / "candidate.f3d")
+    try:
+        d = design(doc)
+        expand(d)
+        r = d.rootComponent
+        require(extract(r, out), "SC がありません。")
+        require(
+            r.attributes.itemByName("SolidCraftLink", "OriginalHistory").value
+            == get("expected-history.json"),
+            "元の履歴が一致しません。",
+        )
+        job = json.loads((path / "edit.json").read_text(encoding="utf8"))
+        changes = (
+            get("changes.json")
+            if (out / "changes.json").exists()
+            else job.get("local", {})
+        )
+        dump(
+            out / "native-values.json",
+            native_parameters(d, get("map.json"), changes, False),
+        )
+        return full_record(d, out, "reopened")["stats"]
+    finally:
+        doc.close(False)
+
+
+def verify_solids(d, expected):
+    r = d.rootComponent
+    bodies = list(r.bRepBodies) + [b for o in r.allOccurrences for b in o.bRepBodies]
+    require(len(bodies) == len(expected), "ボディ数が一致しません。")
+    for s in expected:
+
+        def same(body):
+            bb = body.preciseBoundingBox
+            return (
+                body.isSolid
+                and math.isclose(
+                    body.volume * 1000, s["volume"], rel_tol=1e-4, abs_tol=0.001
+                )
+                and all(
+                    abs(a * 10 - b) < 0.01
+                    for point, k in [(bb.minPoint, "min"), (bb.maxPoint, "max")]
+                    for a, b in zip(point.asArray(), s["bbox"][k])
+                )
+            )
+
+        i = next((i for i, b in enumerate(bodies) if same(b)), None)
+        require(i is not None, "SolidCraft と体積または外形が異なります。")
+        bodies.pop(i)
+
+
+def edit_part(app, folder, p):
+    build = folder / pick_id(p["build"])
+    job = json.loads((build / "part.json").read_text(encoding="utf8"))
+    doc = load_archive(app, folder / "input.f3d")
+    try:
+        d = design(doc)
+        require(
+            not doc.isSaved
+            and not doc.documentReferences.count
+            and not d.rootComponent.allOccurrences.count,
+            "独立部品を選択してください。",
+        )
+        before = audit(d)
+        require(before["history"], "元の履歴がありません。")
+        verify_solids(d, job["before"])
+
+        def parameter(design, name, info):
+            v = require(
+                design.allParameters.itemByName(name),
+                "元の寸法が見つかりません。" + name,
+            )
+            require(
+                (v.unit or "unitless") == info["unit"],
+                "元の寸法の単位が異なります。" + name,
+            )
+            return v
+
+        resolved = {}
+        for name, info in job["changes"].items():
+            if "feature" in info:
+                feat = info["feature"]
+                candidates = []
+                for q in d.rootComponent.modelParameters:
+                    if q.unit != info["unit"] or not math.isclose(
+                        q.value, info["base"], abs_tol=1e-7
+                    ):
+                        continue
+                    owner = safe_attr(q, "createdBy")
+                    if (
+                        owner
+                        and owner.objectType == "adsk::fusion::" + feat["type"]
+                        and safe_attr(owner, "name") == feat["name"]
+                    ):
+                        candidates.append(q.name)
+                require(
+                    len(candidates) == 1,
+                    "元の加工寸法を特定できません。" + feat["name"],
+                )
+                name = candidates[0]
+            require(name not in resolved, "重複する加工寸法です。")
+            resolved[name] = info
+        job["changes"] = resolved
+        for name, info in job["changes"].items():
+            v = parameter(d, name, info)
+            require(
+                math.isclose(v.value, info["base"], abs_tol=1e-7),
+                "元寸法が異なります。" + name,
+            )
+        for name, info in job["changes"].items():
+            parameter(d, name, info).value = info["target"]
+        require(d.computeAll(), "再計算に失敗しました。")
+
+        if job.get("additions"):
+            for item in job["newParams"]:
+                unit = item["unit"] if item["unit"] != "unitless" else ""
+                require(
+                    not d.allParameters.itemByName(item["name"]),
+                    "パラメータ名が重複しています。",
+                )
+                require(
+                    d.userParameters.add(
+                        item["name"],
+                        C.ValueInput.createByString(str(item["value"]) + " " + unit),
+                        unit,
+                        "SolidCraft",
+                    ),
+                    "追加変数を作成できません。",
+                )
+            sketches = {}
+            for feature in job["additions"]:
+                replay(d.rootComponent, feature, d, sketches)
+            require(d.computeAll(), "追加加工を計算できません。")
+            current = audit(d)
+            require(
+                current["history"][: len(before["history"])] == before["history"],
+                "元の加工順序が変わりました。",
+            )
+            before = current
+
+        def validate(reloaded):
+            a = audit(reloaded)
+            for field in ("history", "stats", "sketchCount", "components"):
+                require(a[field] == before[field], "加工履歴が変わりました。" + field)
+            values = {}
+            for name, info in job["changes"].items():
+                v = parameter(reloaded, name, info)
+                require(
+                    math.isclose(v.value, info["target"], abs_tol=1e-7),
+                    "再計算後に寸法が一致しません。" + name,
+                )
+                values[name] = v.value
+            verify_solids(reloaded, job["after"])
+            return values
+
+        validate(d)
+        for old in d.rootComponent.attributes.itemsByGroup("SolidCraftLink"):
+            old.deleteMe()
+        embed(d.rootComponent, build / "source.sc")
+        return check_result(app, doc, d, build / "design.f3d", validate)
+    finally:
+        if doc.isValid and not doc.isSaved and doc in list(app.documents):
+            doc.close(False)
+
+
+def rebuild_tree(app, folder, p):
+    build = folder / pick_id(p["build"])
+    spec = json.loads((build / "model.json").read_text(encoding="utf8"))
+    doc, d = blank(app)
+    try:
+        root = d.rootComponent
+        definitions = {0: root}
+
+        def solids(comp, cid):
+            row = spec["parts"][str(cid)]
+            if row["count"]:
+                require(type(cid) == int and cid >= 0, "部品番号エラー")
+                im = app.importManager
+                tmp = im.importToNewDocument(
+                    im.createSTEPImportOptions(str(build / (str(cid) + ".step")))
+                )
+                try:
+                    copy_bodies(tmp, comp, row["count"])
+                finally:
+                    if (
+                        tmp
+                        and tmp.isValid
+                        and not tmp.isSaved
+                        and tmp in list(app.documents)
+                    ):
+                        tmp.close(False)
+
+        solids(root, 0)
+        todo = spec["nodes"][:]
+        local = {}
+        while todo:
+            ready = [n for n in todo if n["parent"] in definitions]
+            require(ready, "部品の親子関係が不正です。")
+            for n in ready:
+                parent = definitions[n["parent"]]
+                cid = n["component"]
+                mat = C.Matrix3D.create()
+                for i, row in enumerate(n["transform"]):
+                    for j, v in enumerate(row):
+                        mat.setCell(j, i, v / 10 if i == 3 and j < 3 else v)
+                if cid in definitions:
+                    occ = parent.occurrences.addExistingComponent(definitions[cid], mat)
+                else:
+                    occ = parent.occurrences.addNewComponent(mat)
+                    comp = occ.component
+                    definitions[cid] = comp
+                    comp.name = spec["parts"][str(cid)]["name"]
+                    solids(comp, cid)
+                if n["grounded"]:
+                    occ.isGrounded = True
+                local[n["id"]] = occ
+                todo.remove(n)
+        anchor = any(0 in (j["a"], j["b"]) for j in spec["joints"])
+        if anchor:
+            local[0] = root.occurrences.addNewComponent(C.Matrix3D.create())
+            local[0].component.name = "World"
+            local[0].isGrounded = True
+        names = {}
+        wanted = {j[k] for j in spec["joints"] for k in ("a", "b")}
+        for id in wanted:
+            choices = [
+                o.fullPathName
+                for o in root.allOccurrences
+                if (o.nativeObject or o) == local[id]
+            ]
+            require(len(choices) == 1, "繰り返し部品内の接続先が一意ではありません。")
+            names[id] = choices[0]
+        expected = {o.fullPathName: matrix(o) for o in root.allOccurrences}
+        require(len(expected) == root.allOccurrences.count, "部品名が重複しています。")
+        d.designType = F.DesignTypes.ParametricDesignType
+        root = d.rootComponent
+        occs = {o.fullPathName: o for o in root.allOccurrences}
+        for j in spec["joints"]:
+            make_joint(root, {k: occs[name] for k, name in names.items()}, j)
+        for v in spec["params"]:
+            require(
+                d.userParameters.add(
+                    v["name"],
+                    C.ValueInput.createByString(str(v["value"]) + " " + v["unit"]),
+                    v["unit"],
+                    "SolidCraft",
+                ),
+                v["name"],
+            )
+        require(d.computeAll(), "再計算に失敗しました。")
+
+        def verify(reloaded):
+            actual = {
+                o.fullPathName: matrix(o) for o in reloaded.rootComponent.allOccurrences
+            }
+            require(
+                expected.keys() == actual.keys()
+                and all(
+                    abs(a - b) < 1e-5
+                    for name, t in expected.items()
+                    for a, b in zip(t, actual[name])
+                ),
+                "再読込後の部品配置が異なります。",
+            )
+            require(
+                reloaded.rootComponent.asBuiltJoints.count == len(spec["joints"]),
+                "ジョイント数が異なります。",
+            )
+            verify_solids(reloaded, spec["measure"])
+            return dict(
+                placements=len(expected) - int(anchor), bodies=len(spec["measure"])
+            )
+
+        verify(d)
+        embed(root, build / "source.sc")
+        return check_result(app, doc, d, build / "design.f3d", verify)
+    finally:
+        if doc.isValid and not doc.isSaved and doc in list(app.documents):
+            doc.close(False)
+
+
+def checked_child(parent, fid):
+    import adsk, time
+
+    for attempt in range(4):
+        folders = parent.dataFolders
+        try:
+            match = folders.itemById(fid)
+        except (RuntimeError, AttributeError):
+            match = None
+        if not match:
+            match = next((x for x in folders if x.id == fid), None)
+        if (
+            match
+            and match.id == fid
+            and match.parentFolder
+            and match.parentFolder.id == parent.id
+        ):
+            return match
+        if attempt < 3:
+            for _ in range(6):
+                adsk.doEvents()
+                time.sleep(0.15)
+    raise RuntimeError(
+        "フォルダの読み込みが完了していないか、保存先が移動しました。再度一覧を更新してください。"
+    )
+
+
+def remote_folder(app, scope):
+    require(
+        not app.isOffLine and scope.get("hub") and scope.get("project"),
+        "オンラインのハブを指定してください。",
+    )
+    hub = hub_for(app, scope)
+    require(hub.id == scope["hub"], "ハブが一致しません。")
+    project = require(
+        hub.dataProjects.itemById(scope["project"]),
+        "プロジェクトにアクセスできません。",
+    )
+    require(project.id == scope["project"], "プロジェクトが変更されました。")
+    parent = project.rootFolder
+    for fid in scope["parents"]:
+        parent = checked_child(parent, fid)
+    require(parent.id == scope["id"], "クラウドのフォルダが変わりました。")
+    return parent
+
+
+def remote_entry(file):
+    return dict(
+        name=file.name,
+        version=file.versionId,
+        lineage=file.id,
+        revision=file.versionNumber,
+        complete=file.isComplete,
+        linked=file.hasChildReferences,
+    )
+
+
+def exact_head(app, parent, version):
+    # A hub switch can leave dataFiles empty even after the folder becomes available.
+    # Resolve an immutable ID and prove membership before returning its current head.
+    import adsk, time
+
+    for attempt in range(4):
+        try:
+            file = parent.dataFiles.itemById(version) or app.data.findFileById(version)
+        except (RuntimeError, AttributeError):
+            file = None
+        if file:
+            head = file.latestVersion
+            if head:
+                require(
+                    head.id == file.id
+                    and head.parentFolder.id == parent.id
+                    and head.fileExtension.lower() == "f3d",
+                    "クラウド側で設計が移動しました。",
+                )
+                return head
+        if attempt != 3:
+            for _ in range(6):
+                adsk.doEvents()
+                time.sleep(0.25)
+    return None
+
+
+def remote_transfer(app, base, p):
+    import adsk, time, hashlib
+
+    scope = p["scope"]
+    op = p["action"]
+    # save_version performs its own verified lookup inside the rejection guard.
+    if op != "remote_version":
+        parent = remote_folder(app, scope)
+    if op == "remote_history":
+        file = require(
+            next(
+                (
+                    x
+                    for x in parent.dataFiles
+                    if x.versionId == p["version"] and x.fileExtension.lower() == "f3d"
+                ),
+                None,
+            ),
+            "一覧を更新してから履歴を開いてください。",
+        )
+        versions = {
+            v.versionId: dict(
+                name=v.name, version=v.versionId, revision=v.versionNumber
+            )
+            for v in file.versions
+            if v.id == file.id
+        }
+        versions[file.versionId] = dict(
+            name=file.name, version=file.versionId, revision=file.versionNumber
+        )
+        return dict(
+            versions=sorted(versions.values(), key=lambda v: -v["revision"]),
+            parents=[
+                (x.name, x.versionNumber, x.versionId) for x in file.parentReferences
+            ]
+            if file.hasParentReferences
+            else [],
+            children=[
+                (x.name, x.versionNumber, x.versionId) for x in file.childReferences
+            ]
+            if file.hasChildReferences
+            else [],
+        )
+    if op == "remote_list":
+        if p.get("expected"):
+            found = exact_head(app, parent, p["expected"])
+            return [remote_entry(found)] if found else []
+        return [
+            remote_entry(x)
+            for x in parent.dataFiles
+            if x.fileExtension.lower() == "f3d"
+        ]
+    if op == "remote_create":
+        name = p["name"]
+        require(re.fullmatch(r"SolidCraft-[0-9a-f]{12}", name), "無効な新規フォルダ名")
+        require(
+            not any(d.name.casefold() == name.casefold() for d in parent.dataFolders),
+            "同名フォルダがあります。",
+        )
+        target = require(parent.dataFolders.add(name), "フォルダを作成できません。")
+        return dict(id=target.id, name=target.name)
+    stage = base / "projects" / pick_id(p["stage"])
+    require(stage.is_dir(), "作業コピーが見つかりません。")
+    if op == "remote_version_status":
+        return saved_document_status(app, stage, p, parent)
+    if op == "remote_version":
+        try:
+            return save_version(app, stage, p)
+        except Exception:
+            if not (stage / "submitted.json").exists():
+                dump(stage / "rejected.json", dict(saved=False))
+            raise
+    if op == "remote_upload":
+        name = p["name"]
+        require(
+            re.fullmatch(r"[^/\\:*?\"<>|\x00-\x1f]{1,84} SC-[0-9a-f]{12}", name),
+            "ファイル名を確認してください。",
+        )
+        src = stage / (name + ".f3d")
+        require(
+            src.is_file()
+            and hashlib.sha256(src.read_bytes()).hexdigest() == p["sha256"],
+            "送信前に内容が変化しました。",
+        )
+        require(
+            not any(x.name.casefold() == name.casefold() for x in parent.dataFiles),
+            "同名の設計があります。二重送信を止めました。",
+        )
+        require(
+            not (stage / "submitted.json").exists(),
+            "送信済みの可能性があります。クラウドを再確認してください。",
+        )
+        dump(stage / "submitted.json", dict(name=name, folder=parent.id))
+        future = require(parent.uploadFile(str(src)), "送信を開始できませんでした。")
+        end = time.monotonic() + (18 if p.get("defer") else 180)
+        refresh_at = time.monotonic() + 8
+        while (
+            future.uploadState == C.UploadStates.UploadProcessing
+            and time.monotonic() < end
+        ):
+            adsk.doEvents()
+            if time.monotonic() >= refresh_at:
+                match = [x for x in parent.dataFiles if x.name == name]
+                if (
+                    len(match) == 1
+                    and match[0].isComplete
+                    and match[0].versionNumber == 1
+                ):
+                    return remote_entry(match[0])
+                refresh_at = time.monotonic() + 6
+            time.sleep(0.08)
+        if p.get("defer") and future.uploadState == C.UploadStates.UploadProcessing:
+            return dict(waiting=True)
+        require(
+            future.uploadState == C.UploadStates.UploadFinished,
+            "アップロードの完了を確認できません。再送せず更新してください。",
+        )
+        file = require(future.dataFile, "送信したデータを確認できません。")
+        require(
+            file.parentFolder.id == parent.id and file.name == name,
+            "クラウドでの保存先が一致しません。",
+        )
+        while not file.isComplete and time.monotonic() < end:
+            adsk.doEvents()
+            if time.monotonic() >= refresh_at:
+                file = next((x for x in parent.dataFiles if x.id == file.id), file)
+                refresh_at = time.monotonic() + 6
+            time.sleep(0.1)
+        return remote_entry(file)
+    file = next(
+        (x for x in parent.dataFiles if x.versionId == p["version"]), None
+    ) or exact_head(app, parent, p["version"])
+    require(
+        file and file.versionId == p["version"],
+        "版が更新されました。もう一度確認してください。",
+    )
+    require(file.isComplete, "Fusion が処理中です。しばらくしてから更新してください。")
+    prior = list(app.documents)
+    require(
+        not any(
+            doc.isSaved and doc.dataFile and doc.dataFile.id == file.id for doc in prior
+        ),
+        "対象は Fusion で開かれています。閉じてから更新してください。",
+    )
+    doc = require(app.documents.open(file, False), "クラウドの設計を開けません。")
+    try:
+        require(
+            doc not in prior
+            and doc.dataFile.versionId == p["version"]
+            and not doc.isModified,
+            "設計が一致しません。",
+        )
+        d = design(doc)
+        root = d.rootComponent
+        result = remote_entry(file)
+        result.update(
+            stats=stats(d),
+            embedded=extract(root, stage),
+            linked=bool(doc.documentReferences.count),
+        )
+        if result["embedded"]:
+            result["sourceSHA256"] = hashlib.sha256(
+                (stage / "embedded.sc").read_bytes()
+            ).hexdigest()
+        if not result["linked"]:
+            export(d, stage / "received.f3d", True)
+        if p.get("check"):
+            check = stage / "check.json"
+            record = json.loads(check.read_text(encoding="utf8"))
+            require(
+                result.get("sourceSHA256") == record["sourceSHA256"],
+                "クラウドの SC と送信時の SC が一致しません。",
+            )
+            for k, v in result["stats"].items():
+                if k in record:
+                    require(v == record[k], "クラウド再読込で構成が変わりました。" + k)
+            if record.get("assembly"):
+                independent = independent_record(d, stage)
+                meta = original_record(d)[1]
+                require(
+                    meta["external"] == record["assembly"]["references"]
+                    and meta["originalVersion"] == record["assembly"]["version"],
+                    "参照元の情報が一致しません。",
+                )
+                dump(stage / "assembly-proof.json", independent)
+            if record.get("commit"):
+                check_commit(base, doc, d, result, record["commit"])
+            if record.get("measure"):
+                verify_solids(d, record["measure"])
+            result["verified"] = True
+        return result
+    finally:
+        if (
+            doc not in prior
+            and doc.isValid
+            and not doc.isModified
+            and not doc.isVisible
+        ):
+            doc.close(False)
+
+
+def distance_mm(d, expr):
+    if isinstance(expr, (float, int)):
+        return expr
+    expression = literal(expr)
+    require(
+        d.fusionUnitsManager.isValidExpression(expression, "mm"),
+        "長さの式を確認してください。" + expression,
+    )
+    return d.fusionUnitsManager.evaluateExpression(expression, "mm") * 10
+
+
+def collect(values):
+    result = C.ObjectCollection.create()
+    for x in values:
+        result.add(require(x, "対象が見つかりません。"))
+    return require(result if result.count else None, "対象が空です。")
+
+
+def support_line(comp, origin, direction):
+    start = point(origin)
+    end = point([v + 20 * a for v, a in zip(origin, direction)])
+    sk = comp.sketches.add(comp.xYConstructionPlane)
+    sk.name = "Pattern axis"
+    axis = sk.sketchCurves.sketchLines.addByTwoPoints(start, end)
+    axis.isConstruction = True
+    sk.isLightBulbOn = False
+    return axis
+
+
+def local_sketch(comp, base, x, y):
+    # Place the plane in component space; use the actual Fusion sketch frame.
+    def world(pos):
+        return point([v + pos[0] * i + pos[1] * j for v, i, j in zip(base, x, y)])
+
+    if x == [1, 0, 0] and y == [0, 1, 0]:
+        sk = sketch_at(comp, base[2])
+    else:
+        anchors = comp.sketches.add(comp.xYConstructionPlane)
+        pts = [anchors.sketchPoints.add(world(q)) for q in [(0, 0), (20, 0), (0, 20)]]
+        planes = comp.constructionPlanes
+        args = planes.createInput()
+        require(args.setByThreePoints(*pts), "作図平面を配置できません。")
+        plane = planes.add(args)
+        sk = comp.sketches.add(plane)
+        anchors.isLightBulbOn = plane.isLightBulbOn = False
+    return sk, lambda pos: sk.modelToSketchSpace(world(pos))
+
+
+def angle_input(v):
+    try:
+        return C.ValueInput.createByReal(math.radians(float(v)))
+    except (ValueError, TypeError):
+        return C.ValueInput.createByString(str(v))
+
+
+def operations(comp, f, d, sketches):
+    kind = f["type"]
+
+    def bodies(names):
+        return [
+            require(comp.bRepBodies.itemByName(n), "対象ボディなし " + n) for n in names
+        ]
+
+    def profile(field):
+        sk = sketches[field["sketch"]]
+        require(sk.profiles.count == 1, "断面を一意に確定できません。")
+        sk.isLightBulbOn = False
+        return sk.profiles.item(0)
+
+    def xyz(v):
+        return [distance_mm(d, n) for n in v]
+
+    if kind == "sweep":
+        path = sketches[f["path_sketch"]]
+        edges = collect(sketches[("curve", f["path_sketch"], key)] for key in f["path"])
+        chain = (
+            comp.features.createPath(edges.item(0), False)
+            if edges.count == 1
+            else F.Path.create(edges, F.ChainedCurveOptions.noChainedCurves)
+        )
+        features = comp.features.sweepFeatures
+        op = {"new_body": 3, "join": 0, "cut": 1, "intersect": 2}[f["operation"]]
+        args = features.createInput(profile(f), chain, op)
+        if f.get("targets"):
+            args.participantBodies = bodies(f["targets"])
+        feature = features.add(args)
+        path.isLightBulbOn = False
+    elif kind in ("pattern", "mirror"):
+        targets = (
+            collect(sketches[("feature", key)] for key in f["features"])
+            if f.get("features")
+            else collect(bodies(f["bodies"]))
+        )
+        if kind == "mirror":
+            plane = {
+                "XY": comp.xYConstructionPlane,
+                "XZ": comp.xZConstructionPlane,
+                "YZ": comp.yZConstructionPlane,
+            }[f["plane"]["name"]]
+            features = comp.features.mirrorFeatures
+            args = features.createInput(targets, plane)
+        else:
+            spec = f["pattern"]
+            unitless = lambda v: C.ValueInput.createByString(str(v))
+            if spec["type"] == "circular":
+                features = comp.features.circularPatternFeatures
+                axis = support_line(comp, xyz(spec["origin"]), spec["axis"])
+                args = features.createInput(targets, axis)
+                args.quantity = unitless(spec["count"])
+                args.totalAngle = angle_input(spec["angle"])
+                args.isSymmetric = False
+            elif spec["type"] == "rectangular":
+                features = comp.features.rectangularPatternFeatures
+
+                def direction(i):
+                    return [
+                        support_line(comp, [0, 0, 0], spec["dir" + i]),
+                        unitless(spec["count" + i]),
+                        val(spec["spacing" + i]),
+                    ]
+
+                args = features.createInput(
+                    targets,
+                    *direction("1"),
+                    F.PatternDistanceType.SpacingPatternDistanceType,
+                )
+                if spec.get("dir2"):
+                    require(
+                        args.setDirectionTwo(*direction("2")),
+                        "2方向目の設定に失敗しました。",
+                    )
+            else:
+                raise ValueError("未対応のパターン " + spec["type"])
+        feature = features.add(args)
+    elif kind == "revolve":
+        axis = f["axis"]
+        require(
+            axis["type"] == "world" and not f.get("angle2"), "回転軸を特定できません。"
+        )
+        ref = {
+            "X": comp.xConstructionAxis,
+            "Y": comp.yConstructionAxis,
+            "Z": comp.zConstructionAxis,
+        }[axis["axis"]]
+        features = comp.features.revolveFeatures
+        args = features.createInput(
+            profile(f),
+            ref,
+            {"new_body": 3, "join": 0, "cut": 1, "intersect": 2}[f["operation"]],
+        )
+        require(
+            args.setAngleExtent(bool(f.get("symmetric")), angle_input(f["angle"])),
+            "回転角度エラー",
+        )
+        if f.get("targets"):
+            args.participantBodies = bodies(f["targets"])
+        feature = features.add(args)
+    elif kind == "loft":
+        features = comp.features.loftFeatures
+        args = features.createInput(
+            {"new_body": 3, "join": 0, "cut": 1, "intersect": 2}[f["operation"]]
+        )
+        for section in f["sections"]:
+            args.loftSections.add(profile(section))
+        feature = features.add(args)
+    elif kind == "move":
+        transform = C.Matrix3D.create()
+        if f.get("rotate_axis"):
+            angle = d.fusionUnitsManager.evaluateExpression(str(f["angle"]), "rad")
+            require(
+                transform.setToRotation(
+                    angle,
+                    C.Vector3D.create(*f["rotate_axis"]),
+                    point(xyz(f.get("rotate_origin", [0, 0, 0]))),
+                ),
+                "回転を設定できません。",
+            )
+        transform.translation = C.Vector3D.create(
+            *(v / 10 for v in xyz(f.get("translate", [0, 0, 0])))
+        )
+        features = comp.features.moveFeatures
+        args = features.createInput2(collect(bodies(f["bodies"])))
+        args.defineAsFreeMove(transform)
+        feature = features.add(args)
+    elif kind == "shell":
+        faces = []
+        for coord in f["faces"]:
+            pt = point(xyz(coord))
+            matches = []
+            for body in comp.bRepBodies:
+                for face in body.faces:
+                    ok, u = face.evaluator.getParameterAtPoint(pt)
+                    if ok and face.evaluator.isParameterOnFace(u):
+                        ok, v = face.evaluator.getPointAtParameter(u)
+                        if ok and v.distanceTo(pt) < 1e-5:
+                            matches.append(face)
+            require(len(matches) == 1, "シェルの対象面を特定できません。")
+            faces.append(matches[0])
+        features = comp.features.shellFeatures
+        args = features.createInput(collect(faces), False)
+        args.insideThickness = val(f["thickness"])
+        feature = features.add(args)
+    elif kind == "remove":
+        for obj in bodies(f["bodies"]):
+            feature = comp.features.removeFeatures.add(obj)
+    else:
+        raise ValueError(kind)
+    feature = require(feature, "加工の作成に失敗しました。")
+    if f.get("body_names") and feature.bodies.count == len(f["body_names"]):
+        for i, name in enumerate(f["body_names"]):
+            feature.bodies.item(i).name = name
+    return feature
+
+
+def version_model(d):
+    a = audit(d)
+    r = d.rootComponent
+    solids = []
+    for b in list(r.bRepBodies) + [b for o in r.allOccurrences for b in o.bRepBodies]:
+        require(b.isSolid, "サーフェスを含む設計は別の設計として保存してください。")
+        bb = b.preciseBoundingBox
+        solids.append(
+            dict(
+                volume=b.volume * 1000,
+                bbox={
+                    k: [x * 10 for x in point.asArray()]
+                    for k, point in [("min", bb.minPoint), ("max", bb.maxPoint)]
+                },
+            )
+        )
+    a["measure"] = solids
+    a["parameters"] = {
+        v.name: [v.unit, v.expression, v.value]
+        for v in d.allParameters
+        if v.unit != "Text"
+        and "limit" not in str(safe_attr(v, "role", "")).lower()
+        and not str(safe_attr(safe_attr(v, "createdBy"), "objectType", "")).endswith(
+            "::AsBuiltJoint"
+        )
+    }
+    return a
+
+
+def check_version_model(d, expected, generated=False):
+    actual = audit(d)
+
+    def structure(a):
+        return [
+            (x[1], x[2], x[3]) for x in a["history"] if not x[1].endswith("::Snapshot")
+        ]
+
+    require(
+        structure(actual) == structure(expected)
+        and all(
+            actual[k] == expected[k] for k in ("components", "sketchCount", "groups")
+        ),
+        "加工履歴が異なります。別の設計として保存してください。",
+    )
+    require(
+        actual["occ"].keys() == expected["occ"].keys(),
+        "コンポーネントの構成が異なります。",
+    )
+    for k, (n, t) in expected["occ"].items():
+        m, u = actual["occ"][k]
+        require(
+            n == m and max(abs(x - y) for x, y in zip(t, u)) < 0.001,
+            "配置が異なります。" + k,
+        )
+    require(
+        len(actual["joints"]) == len(expected["joints"]), "ジョイント数が一致しません。"
+    )
+    for j, q in zip(actual["joints"], expected["joints"]):
+        require(
+            all(
+                j[k] == q[k]
+                for k in (
+                    "group",
+                    "path",
+                    "a",
+                    "b",
+                    "type",
+                    "name",
+                    "suppressed",
+                    "locked",
+                    "health",
+                )
+            ),
+            "ジョイントが異なります。" + j["name"],
+        )
+        for v, w in zip(j["values"], q["values"], strict=True):
+            if not generated:
+                require(
+                    abs(v["base"] - w["base"]) < 1e-4,
+                    "駆動値が異なります。" + j["name"],
+                )
+            for l, h in zip(v["limits"], w["limits"]):
+                require(
+                    l is None
+                    and h is None
+                    or l is not None
+                    and h is not None
+                    and abs((l - v["base"]) - (h - w["base"])) < 1e-4,
+                    "可動範囲が異なります。" + j["name"],
+                )
+    for name, (unit, _, value) in expected["parameters"].items():
+        param = d.allParameters.itemByName(name)
+        require(
+            param
+            and param.unit == unit
+            and math.isclose(param.value, value, abs_tol=1e-6),
+            "再計算後の寸法が異なります。" + name,
+        )
+    verify_solids(d, expected["measure"])
+
+
+def sc_positions(src):
+    import zipfile
+
+    with zipfile.ZipFile(src) as z:
+        doc = json.loads(z.read("document.json"))
+    return {
+        x["name"]: x["values"] for x in (doc.get("assembly") or {}).get("joints", [])
+    }
+
+
+def apply_version(d, stage, wanted, mode):
+    r = d.rootComponent
+    generated = mode == "history"
+    old = {}
+    new = {}
+    if generated and wanted["joints"]:
+        require(extract(r, stage), "元の SC の駆動基準を確認できません。")
+        old = sc_positions(stage / "embedded.sc")
+        new = sc_positions(stage / "source.sc")
+    actual = audit(d)
+    require(
+        actual["components"] == wanted["components"]
+        and actual["occ"].keys() == wanted["occ"].keys(),
+        "元の部品構成が異なります。",
+    )
+    require(
+        {x[0] for x in actual["params"]} == {x[0] for x in wanted["params"]},
+        "変数の追加や削除は別の設計として保存してください。",
+    )
+    for name, expr, unit in wanted["params"]:
+        param = require(d.userParameters.itemByName(name), name)
+        require(param.unit == unit, "変数の単位が異なります。")
+        if param.expression != expr:
+            param.expression = expr
+    require(d.computeAll(), "変数を再計算できません。")
+    for name, (unit, expr, value) in wanted["parameters"].items():
+        param = d.allParameters.itemByName(name)
+        if not param or param.unit != unit:
+            raise RuntimeError("対応する寸法を確認できません。" + name)
+        if param.expression != expr and not math.isclose(
+            param.value, value, abs_tol=1e-8
+        ):
+            param.expression = expr
+    require(d.computeAll(), "寸法を再計算できません。")
+    require(
+        len(wanted["joints"]) == len(actual["joints"]), "ジョイントの数が異なります。"
+    )
+    for j, prev in zip(wanted["joints"], actual["joints"]):
+        require(
+            all(prev[k] == j[k] for k in ("group", "path", "type", "a", "b")),
+            "ジョイントの参照先が異なります。",
+        )
+        if j["path"]:
+            continue
+        target = require(
+            getattr(r, j["group"]).itemByName(prev["name"]),
+            "ジョイントが見つかりません。",
+        )
+        if j["name"] != prev["name"]:
+            target.name = j["name"]
+        vals = j["values"]
+        if not vals:
+            continue
+        aims = [v["base"] for v in vals]
+        if generated:
+            key = j["name"]
+            require(
+                key in new and key in old, "SC のジョイントに対応がありません。" + key
+            )
+            aims = [
+                v["base"] + (math.degrees(y - x) if v["prop"] == "rotation" else y - x)
+                for v, x, y in zip(prev["values"], old[key], new[key], strict=True)
+            ]
+        limits = [
+            [
+                None if limit is None else limit + aim - v["base"]
+                for limit in v["limits"]
+            ]
+            for v, aim in zip(vals, aims)
+        ]
+        if not generated and vals == prev["values"]:
+            continue
+        existing = motion_info(target)[1]
+        if any(
+            x != y and (x is None or y is None or abs(x - y) > 1e-6)
+            for value, pair in zip(existing, limits)
+            for x, y in zip(value["limits"], pair)
+        ):
+            set_limits(target, limits)
+        for v, aim in zip(vals, aims):
+            setattr(target.jointMotion, v["prop"] + "Value", aim / v["factor"])
+    if d.snapshots.hasPendingSnapshot:
+        d.snapshots.add()
+    require(d.computeAll(), "ジョイントの再計算に失敗しました。")
+    check_version_model(d, wanted, generated)
+
+
+def version_file(app, scope, t):
+    require(
+        app.data.activeHub.id == scope["hub"],
+        "対象のハブに切り替えてから保存してください。",
+    )
+    parent = remote_folder(app, scope)
+    file = next((x for x in parent.dataFiles if x.id == t["lineage"]), None)
+    if not file and hasattr(parent.dataFiles, "itemById"):
+        file = exact_head(app, parent, t["version"])
+    require(file and file.id == t["lineage"], "保存先が移動しました。")
+    require(
+        file.versionId == file.latestVersion.versionId == t["version"]
+        and file.versionNumber == t["revision"]
+        and file.name == t["name"]
+        and file.fileExtension.lower() == "f3d",
+        "クラウドに変更があります。最新版を受け取ってください。",
+    )
+    require(file.isComplete, "Fusion が対象の版を処理中です。")
+    if file.isInUse:
+        owners = list(file.inUseBy)
+        only_self = bool(owners) and all(
+            u.userId == app.currentUser.userId for u in owners
+        )
+        require(only_self, "他のユーザーが編集中か、編集者を確認できません。")
+    require(
+        not file.isReadOnly,
+        "読み取り専用です。Fusion で編集権限と使用中のファイルを確認してください。",
+    )
+    return file
+
+
+def original_record(d):
+    import base64, zlib
+
+    attr = require(
+        d.rootComponent.attributes.itemByName("SolidCraftLink", "OriginalHistory"),
+        "独立版の元履歴がありません。",
+    )
+    return attr.value, json.loads(zlib.decompress(base64.b64decode(attr.value)))
+
+
+def independent_record(d, stage):
+    packed, meta = original_record(d)
+    require(
+        not d.parentDocument.documentReferences.count, "独立版に外部参照があります。"
+    )
+    # Verify actual Fusion parameters as well as the embedded SC and metadata.
+    doc = d.parentDocument
+    measured = native_parameters(
+        d,
+        meta["mapping"],
+        meta.get("local", {}),
+        False,
+        revision=doc.dataFile.versionId if doc.isSaved else None,
+    )
+    if doc.isSaved:
+        dump(
+            stage / "cloud-values.json",
+            dict(version=doc.dataFile.versionId, values=measured),
+        )
+    else:
+        dump(stage / "archive-values.json", measured)
+    state = full_record(d, stage, "reopened")
+    state["original"] = packed
+    return state
+
+
+def compare_independent(d, stage, expected):
+    actual = independent_record(d, stage)
+
+    def equal(a, b):
+        if isinstance(a, dict):
+            return (
+                isinstance(b, dict)
+                and a.keys() == b.keys()
+                and all(equal(v, b[k]) for k, v in a.items())
+            )
+        if isinstance(a, list):
+            return (
+                isinstance(b, list)
+                and len(a) == len(b)
+                and all(equal(x, y) for x, y in zip(a, b))
+            )
+        if isinstance(a, float):
+            return isinstance(b, (float, int)) and math.isclose(
+                a, b, abs_tol=1e-5, rel_tol=1e-7
+            )
+        return a == b
+
+    for key in expected:
+        require(equal(expected[key], actual[key]), "独立版の照合に失敗しました。" + key)
+    return actual
+
+
+def apply_independent(d, stage, wanted, target):
+    import hashlib, base64, zlib
+
+    root = d.rootComponent
+    require(
+        not target.get("origin")
+        and extract(root, stage)
+        and hashlib.sha256((stage / "embedded.sc").read_bytes()).hexdigest()
+        == target.get("priorSHA256"),
+        "前回保存した作業コピーと一致しません。",
+    )
+    packed, old = original_record(d)
+    new = json.loads(zlib.decompress(base64.b64decode(wanted["original"])))
+    previous = old.pop("local", {})
+    current = new.pop("local", {})
+    require(
+        old == new,
+        "独立版の新版保存では部品寸法を変更できます。組立姿勢や床板を変更した場合は別名保存してください。",
+    )
+    changes = {}
+    for name in set(previous) | set(current):
+        x = previous.get(name, current.get(name))
+        y = current.get(name, x)
+        require(
+            {k: v for k, v in x.items() if k != "target"}
+            == {k: v for k, v in y.items() if k != "target"},
+            "部品寸法の対応が異なります。",
+        )
+        initial = x["target"] if name in previous else x["base"]
+        goal = y["target"] if name in current else y["base"]
+        if goal != initial:
+            changes[name] = dict(y, base=initial, target=goal)
+    native_parameters(d, old["mapping"], changes, True, revision=target["version"])
+    native_parameters(d, old["mapping"], changes, False, revision=target["version"])
+    require(
+        root.attributes.add("SolidCraftLink", "OriginalHistory", wanted["original"]),
+        "元履歴を保存できません。",
+    )
+    compare_independent(d, stage, wanted)
+
+
+def verify_received_assembly(app, stage, p):
+    """Check the exported receipt in an unsaved document. No cloud operation."""
+    import hashlib
+
+    archive = stage / "received.f3d"
+    require(
+        hashlib.sha256(archive.read_bytes()).hexdigest() == p["archiveSHA256"],
+        "照合用の F3D が変更されました。",
+    )
+    expected = json.loads((stage / "receipt-proof.json").read_text(encoding="utf8"))
+    doc = load_archive(app, archive)
+    try:
+        d = design(doc)
+        require(
+            not doc.documentReferences.count
+            and extract(d.rootComponent, stage)
+            and hashlib.sha256((stage / "embedded.sc").read_bytes()).hexdigest()
+            == p["sourceSHA256"],
+            "再読込した SC が異なります。",
+        )
+        actual = compare_independent(d, stage, expected)
+        return dict(
+            stats=actual["stats"],
+            references=actual["refs"],
+            values=json.loads(
+                (stage / "archive-values.json").read_text(encoding="utf8")
+            ),
+        )
+    finally:
+        doc.close(False)
+
+
+def rehearse_independent(app, stage, p):
+    """Apply the new dimensions to an unsaved copy, export it and open it again."""
+    import hashlib
+
+    for name in ["old.f3d", "verified.f3d", "source.sc"]:
+        path = stage / name
+        require(
+            path.is_file()
+            and hashlib.sha256(path.read_bytes()).hexdigest() == p["sha"][name],
+            "試験対象が変更されています。",
+        )
+    doc = load_archive(app, stage / "verified.f3d")
+    try:
+        require(not doc.isSaved, "未保存の比較用文書が必要です。")
+        d = design(doc)
+        require(
+            extract(d.rootComponent, stage)
+            and (stage / "embedded.sc").read_bytes()
+            == (stage / "source.sc").read_bytes(),
+            "比較対象の SC が異なります。",
+        )
+        wanted = independent_record(d, stage)
+        dump(stage / "wanted.json", wanted)
+    finally:
+        doc.close(False)
+    doc = load_archive(app, stage / "old.f3d")
+    try:
+        require(
+            not doc.isSaved and not doc.documentReferences.count,
+            "未保存の独立版が必要です。",
+        )
+        d = design(doc)
+        apply_independent(d, stage, wanted, dict(version=None, priorSHA256=p["prior"]))
+        root = d.rootComponent
+        for attr in list(root.attributes.itemsByGroup("SolidCraftLink")):
+            if attr.name == "meta" or attr.name.isdigit():
+                attr.deleteMe()
+        embed(root, stage / "source.sc")
+        export(d, stage / "rehearsal.f3d", True)
+    finally:
+        doc.close(False)
+    doc = load_archive(app, stage / "rehearsal.f3d")
+    try:
+        d = design(doc)
+        compare_independent(d, stage, wanted)
+        require(
+            extract(d.rootComponent, stage)
+            and (stage / "embedded.sc").read_bytes()
+            == (stage / "source.sc").read_bytes(),
+            "新版の SC が異なります。",
+        )
+        return stats(d)
+    finally:
+        doc.close(False)
+
+
+def save_version(app, stage, p):
+    import hashlib
+
+    scope = p["scope"]
+    t = p["target"]
+    mode = p["mode"]
+    src = stage / "source.sc"
+    require(
+        hashlib.sha256(src.read_bytes()).hexdigest() == p["sha"],
+        "保存対象の SC が変わりました。",
+    )
+    require(not (stage / "submitted.json").exists(), "保存済みの可能性があります。")
+    file = version_file(app, scope, t)
+    prior = list(app.documents)
+    require(
+        not any(
+            doc.isSaved and doc.dataFile and doc.dataFile.id == file.id for doc in prior
+        ),
+        "Fusion で対象を閉じてから保存してください。",
+    )
+    linked = mode == "linked"
+    require(linked == file.hasChildReferences, "外部参照の有無が一致しません。")
+    if not linked:
+        probe_path = stage / "verified.f3d"
+        require(
+            hashlib.sha256(probe_path.read_bytes()).hexdigest() == p["designSHA256"],
+            "比較用 F3D が変わりました。",
+        )
+        probe = load_archive(app, probe_path)
+        try:
+            compare = design(probe)
+            require(
+                not probe.documentReferences.count
+                and extract(compare.rootComponent, stage)
+                and (stage / "embedded.sc").read_bytes() == src.read_bytes(),
+                "比較用 F3D と SC が一致しません。",
+            )
+            wanted = (
+                independent_record(compare, stage)
+                if mode == "archive"
+                else version_model(compare)
+            )
+        finally:
+            probe.close(False)
+    previous = app.activeDocument
+    doc = require(app.documents.open(file, True), "クラウドの設計を開けません。")
+    owned = doc not in prior and not doc.isModified
+    delayed = False
+    try:
+        require(
+            owned
+            and doc == app.activeDocument
+            and doc.isSaved
+            and not doc.isModified
+            and doc.dataFile.versionId == t["version"]
+            and not getattr(doc, "isReadOnly", False),
+            "編集中または読み取り専用です。",
+        )
+        d = design(doc)
+        r = d.rootComponent
+        if linked:
+            apply_linked_version(doc, d, stage)
+        else:
+            require(not doc.documentReferences.count, "外部参照があります。")
+            if mode == "archive":
+                apply_independent(d, stage, wanted, t)
+            else:
+                apply_version(d, stage, wanted, mode)
+        for attr in list(r.attributes.itemsByGroup("SolidCraftLink")):
+            if attr.name == "meta" or attr.name.isdigit():
+                attr.deleteMe()
+        embed(r, src)
+        require(
+            r.attributes.add("SolidCraftVersion", "commit", stage.name),
+            "送信識別子を保存できません。",
+        )
+        require(
+            extract(r, stage)
+            and (stage / "embedded.sc").read_bytes() == src.read_bytes(),
+            "保存前の SC 照合に失敗しました。",
+        )
+        record = dict(stats=stats(d), linked=linked)
+        if mode == "archive":
+            record["independent"] = wanted
+        elif not linked:
+            record["model"] = version_model(d)
+        else:
+            record["refs"] = version_refs(doc)
+            record["audit"] = unique_context(d)[0]
+        dump(stage / "proof.json", record)
+        version_file(app, scope, t)
+        require(
+            doc == app.activeDocument
+            and doc.isModified
+            and doc.dataFile.versionId == t["version"]
+            and not app.isOffLine
+            and app.userInterface.activeCommand in ("SelectCommand", ""),
+            "保存直前に設計の状態が変わりました。",
+        )
+        dump(stage / "submitted.json", dict(target=t))
+        require(
+            doc.save("SolidCraft " + stage.name),
+            "新版の保存を確認できません。再送は保留しました。",
+        )
+        # Fusion may only start uploading after the custom event returns.
+        globals()["walk_cache"][("version", stage.name)] = (doc, previous)
+        delayed = True
+        dump(
+            stage / "accepted.json",
+            dict(modified=doc.isModified, revision=doc.dataFile.versionNumber),
+        )
+        return dict(accepted=True)
+    finally:
+        if not delayed and owned and doc.isValid and doc == app.activeDocument:
+            doc.close(False)
+            if previous and previous.isValid and previous in list(app.documents):
+                previous.activate()
+
+
+def saved_document_status(app, stage, p, parent):
+    record = json.loads((stage / "submitted.json").read_text(encoding="utf8"))
+    t = record["target"]
+    current = next(
+        (x for x in parent.dataFiles if x.id == t["lineage"]), None
+    ) or exact_head(app, parent, t["version"])
+    require(current and current.id == t["lineage"], "設計が移動しました。")
+    state = remote_entry(current)
+    key = ("version", stage.name)
+    captured = globals()["walk_cache"].get(key)
+    if captured:
+        doc, previous = captured
+        if doc.isValid and doc in list(app.documents):
+            require(doc.dataFile.id == t["lineage"], "保存対象が変わりました。")
+            state["modified"] = doc.isModified
+            state["revisionInFusion"] = doc.dataFile.versionNumber
+            state["activeJobs"] = app.hasActiveJobs
+            dump(stage / "progress.json", state)
+            if doc.isModified or app.hasActiveJobs:
+                return dict(waiting=True)
+            require(
+                doc == app.activeDocument
+                and design(doc)
+                .rootComponent.attributes.itemByName("SolidCraftVersion", "commit")
+                .value
+                == stage.name,
+                "対象の状態が変わりました。",
+            )
+            doc.close(False)
+            if previous and previous.isValid and previous in list(app.documents):
+                previous.activate()
+        globals()["walk_cache"].pop(key, None)
+    return state
+
+
+def check_commit(base, doc, d, result, commit):
+    attr = d.rootComponent.attributes.itemByName("SolidCraftVersion", "commit")
+    require(attr and attr.value == commit, "保存した版の識別子が異なります。")
+    proof = json.loads(
+        (base / "projects" / pick_id(commit) / "proof.json").read_text(encoding="utf8")
+    )
+    require(
+        result["stats"] == proof["stats"] and result["linked"] == proof["linked"],
+        "保存後の設計構成が異なります。",
+    )
+    if proof["linked"]:
+        require(version_refs(doc) == proof["refs"], "保存後の外部参照が異なります。")
+        check_linked_version(d, proof["audit"])
+    elif "independent" in proof:
+        compare_independent(
+            d, base / "projects" / pick_id(commit), proof["independent"]
+        )
+    else:
+        check_version_model(d, proof["model"])
+    result.update(commit=commit)
+
+
+def version_refs(doc):
+    return sorted(ref.dataFile.versionId for ref in doc.documentReferences)
+
+
+def check_linked_version(d, expected):
+    actual, _ = unique_context(d)
+    require(
+        all(
+            actual[k] == expected[k]
+            for k in ("history", "groups", "stats", "components", "sketchCount")
+        ),
+        "再読込後に構成が変わりました。",
+    )
+    require(actual["occ"].keys() == expected["occ"].keys(), "部品の一覧が異なります。")
+    for name, (n, t) in expected["occ"].items():
+        m, u = actual["occ"][name]
+        require(
+            n == m and max(abs(x - y) for x, y in zip(t, u)) < 1e-4,
+            "再読込後の配置が異なります。" + name,
+        )
+    for j, q in zip(actual["joints"], expected["joints"], strict=True):
+        require(
+            all(
+                j[k] == q[k]
+                for k in ("name", "a", "b", "type", "health", "locked", "suppressed")
+            ),
+            "拘束の状態が異なります。",
+        )
+        for x, y in zip(j["values"], q["values"], strict=True):
+            require(abs(x["base"] - y["base"]) < 1e-5, "再読込後の駆動値が異なります。")
+
+
+def apply_linked_version(doc, d, stage):
+    record = json.loads((stage / "assembly.json").read_text(encoding="utf8"))
+    job = record["job"]
+    require(
+        not job.get("local") and version_refs(doc) == record["references"],
+        "外部参照の変更は別設計として保存してください。",
+    )
+    r = d.rootComponent
+    require(
+        stats(d)["occurrences"] == record["stats"]["occurrences"]
+        and r.bRepBodies.item(0).name == "yuka",
+        "受け取り時の構成と異なります。",
+    )
+    before, _ = unique_context(d)
+    dimensions = {item["name"]: item for item in record["dimensions"]}
+    previous = record.get("previous") or {}
+    for name in set(job["dimensions"]) | set(previous.get("dimensions", {})):
+        src = dimensions[name]
+        param = require(d.allParameters.itemByName(name), "寸法がありません。" + name)
+        require(
+            param.unit == src["unit"]
+            and param.role == src["role"]
+            and param.createdBy.objectType == src["type"]
+            and param.createdBy.timelineObject.index == src["index"]
+            and abs(
+                param.value - previous.get("dimensions", {}).get(name, src["value"])
+            )
+            < 1e-7,
+            "元の寸法が異なります。" + name,
+        )
+        param.value = job["dimensions"].get(name, src["value"])
+    thick = r.features.extrudeFeatures.item(0).extentOne.distance
+    require(thick.name == "d102", "床板を特定できません。")
+    thick.value = -job["values"]["DeckThickness"] / 10
+    cover_joint(r).offset.value = job["offset"] / 10
+    if previous.get("holes"):
+        require(
+            previous["holes"] == job["holes"]
+            and all(
+                job["values"][k] == previous["values"][k]
+                for k in ("SweepDiameter", "SweepLength", "PitchRadius")
+            ),
+            "追加済みのスイープまたはパターンを変更する場合は別設計として保存してください。",
+        )
+    elif job["holes"]:
+        require(
+            not r.features.sweepFeatures.itemByName("SC_Sweep"),
+            "同じスイープがあります。",
+        )
+        cut_pattern(r, dict(job["values"], PatternCount=job["holes"]))
+    require(d.computeAll(), "アセンブリの再計算に失敗しました。")
+    for index in set(job["slides"]) | set(previous.get("slides", {})):
+        src = record["joints"][int(index)]
+        matches = [
+            j
+            for j in r.allJoints
+            if endpoint(j, "occurrenceOne") == src["b"]
+            and endpoint(j, "occurrenceTwo") == src["a"]
+            and j.name == src["name"]
+        ]
+        require(
+            len(matches) == 1
+            and matches[0].assemblyContext
+            and src["type"] == "slider",
+            "参照ジョイントの対応が異なります。",
+        )
+        matches[0].jointMotion.slideValue = (
+            src["values"][0]["base"] + job["slides"].get(index, 0)
+        ) / 10
+    if d.snapshots.hasPendingSnapshot:
+        d.snapshots.add()
+    require(
+        d.computeAll() and version_refs(doc) == record["references"],
+        "外部参照が変わりました。",
+    )
+    after, _ = unique_context(d)
+    require(
+        after["history"][: len(before["history"])] == before["history"]
+        and after["groups"] == before["groups"]
+        and after["stats"]["bodies"] == record["stats"]["bodies"],
+        "元の履歴または構成が変わりました。",
+    )
+    require(after["occ"].keys() == job["poses"].keys(), "配置数が異なります。")
+    for key, t in job["poses"].items():
+        require(
+            max(abs(x - y) for x, y in zip(t, after["occ"][key][1])) < 1e-4,
+            "アセンブリの配置が一致しません。" + key,
+        )
+    require(
+        math.isclose(r.bRepBodies.item(0).volume * 1000, job["volume"], rel_tol=1e-4),
+        "床板形状が一致しません。",
+    )
+
+
+def version_hub(app, base, p):
+    import os
+
+    owner = os.environ.get("SOLIDCRAFT_LINK_SESSION", "")
+    require(
+        owner and p.get("owner") == owner,
+        "別のハブへの新版保存には、作業中の Fusion を閉じてください。",
+    )
+    require(
+        not app.hasActiveJobs
+        and not any(doc.isSaved or doc.isModified for doc in app.documents),
+        "Fusion に作業中の文書があります。ハブを変更できません。",
+    )
+    data = app.data
+    require(data.activeHub.id == p["fromHub"], "アクティブなハブが変わりました。")
+    target = require(data.dataHubs.itemById(p["toHub"]), "ハブが見つかりません。")
+    data.activeHub = target
+    require(data.activeHub.id == target.id, "ハブを切り替えられません。")
+    return True

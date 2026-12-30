@@ -1,0 +1,8 @@
+[Unit]
+Description=SolidCraft Fusion Cloud library
+
+[Service]
+Type=oneshot
+ExecStart=/usr/bin/python3 -B %h/.local/share/solidcraft-link/app/ribbon.py --from-plugin
+TimeoutStartSec=infinity
+UMask=0077
