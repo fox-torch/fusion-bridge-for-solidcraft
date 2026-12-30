@@ -28,6 +28,7 @@ grep -q 'enable --now .*solidcraft-ribbon.path' "$HOME/service-calls"
 export PYTHONPATH="$base/app"
 python3 -B tests/regression.py
 python3 -B tests/test_sources.py
+python3 -B tests/test_history.py
 xvfb-run -a python3 -B tests/first_run.py
 cp "$base/mirror/index.json" "$HOME/before"
 bash install.sh --offline

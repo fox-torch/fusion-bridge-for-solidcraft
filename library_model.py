@@ -33,6 +33,7 @@ class Design:
     cached_versions: list = field(default_factory=list)
     fidelity: str = ""
     linked: int = 0
+    can_recompute: bool = False
 
     @property
     def display_state(self):
@@ -165,6 +166,8 @@ def catalogue():
             fidelity = "精密形状"
         elif info.get("localBaseOnly"):
             fidelity = "形状のみ"
+        elif info.get("timeline", {}).get("replayed"):
+            fidelity = f"履歴再計算 {info['timeline']['matched']}件"
         elif info.get("warnings") or info.get("offlinePart"):
             fidelity = "部分変換"
         else:
@@ -183,6 +186,20 @@ def catalogue():
                 refs,
                 path.stat().st_mtime,
                 fidelity=fidelity,
+                can_recompute=bool(
+                    not info.get("linked")
+                    and not link.get("head")
+                    and not link.get("pending")
+                    and not info.get("localBaseOnly")
+                    and (
+                        not info.get("timeline", {}).get("replayed")
+                        or not (f / "dimensions.json").is_file()
+                    )
+                    and (
+                        (f / "base.f3d").is_file()
+                        or (info.get("sourceSHA256") and (f / "input.f3d").is_file())
+                    )
+                ),
                 linked=int(info.get("linked") or 0) if not link.get("head") else 0,
             )
         )

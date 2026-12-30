@@ -66,6 +66,8 @@ def duplicate(
             "mesh-index.json",
             "model.link.json",
             "dutchman.json",
+            "history.json",
+            "dimensions.json",
             "root.step",
             "baseline.sc",
         ):
@@ -161,6 +163,7 @@ def export(f, b, connect, progress, force_shape=False):
         raise ValueError(
             "外部参照を含むため自動出力を止めました。参照先は変更していません。"
         )
+    protected = info.get("timeline", {}).get("replayed")
     errors = []
     mode = None
     if not force_shape:
@@ -179,7 +182,12 @@ def export(f, b, connect, progress, force_shape=False):
             IndexError,
             TypeError,
         ) as exc:
+            if protected:
+                raise ValueError(
+                    "履歴を保ったまま反映できないため送信を停止しました。" + str(exc)
+                ) from exc
             errors.append(str(exc))
+        check(mode or not protected, "元の履歴への書き戻しに対応していない形式です。")
         if not mode and not info.get("assembly"):
             try:
                 history_spec(b, src, prepare_rebuild(b, src, False))
@@ -194,7 +202,8 @@ def export(f, b, connect, progress, force_shape=False):
             label = "履歴再構築" if mode == "history" else "履歴付き"
         except (ValueError, RuntimeError) as exc:
             if (
-                mode not in ("edit_part", "history")
+                protected
+                or mode not in ("edit_part", "history")
                 or "応答" in str(exc)
                 or "処理中" in str(exc)
             ):
@@ -285,6 +294,11 @@ def import_file(path, known=None):
     _, j, _ = inspect(model)
     check(document(model).get("features"), "変換できる形状がありません。")
     data["mapped"] = len(j["joints"])
+    from history_engine import compile_history
+
+    data["timeline"] = compile_history(f, model, result)
+    if data["timeline"]["replayed"]:
+        label = "履歴を再計算済み"
     ensure_thumbnail(model)
     write(f / "fusion.json", data)
     dest = place(f, list(path.parent.relative_to(ROOT).parts))

@@ -257,6 +257,9 @@ class Library(G.Window):
         note_scroll.set_vexpand(True)
         note_scroll.set_min_content_height(90)
         note_scroll.add(textview)
+        self.recompute = button(
+            "元の F3D から履歴編集用コピーを作る…", self.recompute_history
+        )
         self.source = button("元の F3D 一式を保存…", self.save_source)
         self.source.set_tooltip_text(
             "編集前の指定版と参照先の F3D を版対応表付き ZIP に保存します。"
@@ -278,6 +281,7 @@ class Library(G.Window):
             self.ref,
             self.editions,
             note_scroll,
+            self.recompute,
             self.source,
             actions,
         )
@@ -647,6 +651,7 @@ class Library(G.Window):
         self.row = r = rows[0] if rows else None
         if r:
             self.require_choice = False
+        self.recompute.set_visible(len(rows) == 1 and r.can_recompute)
         self.source.set_visible(
             bool(len(rows) == 1 and r.version and r.folder in self.locations)
         )
@@ -1174,6 +1179,15 @@ class Library(G.Window):
         if self.refresh_row:
             self.run_requests([(self.refresh_row, "refresh", self.refresh_scope)])
 
+    def recompute_history(self, *_):
+        row = self.row
+        if row and self.alert(
+            "取得時の F3D から別の SC を作成しますか？",
+            "受取後の編集は含みません。元ファイルとクラウドは変更しません。全加工を再計算できた場合だけ、同じフォルダに独立したコピーを作成します。\nFusion の起動を許可すると、元の加工と寸法の対応も照合できます。",
+            True,
+        ):
+            self.run_requests([(row, "recompute", None)])
+
     def save_source(self):
         row = self.row
         if self.busy or not row or not row.version:
@@ -1420,6 +1434,7 @@ class Library(G.Window):
             self.message("保存内容を確認中")
         else:
             title = {
+                "recompute": "履歴編集用コピーを作成中",
                 "source": "元の F3D と参照先を保存中",
                 "receive": "設計を取得中",
                 "fresh": "Fusion から再取得中",

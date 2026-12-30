@@ -1,6 +1,8 @@
 """Compare a Dutchman SC edit to an independent replay before changing a native copy."""
 
+from copy import deepcopy
 import hashlib
+from history_engine import LITERAL
 import math
 import re
 from assembly import document
@@ -40,6 +42,37 @@ def compare(a, b):
     return False
 
 
+def dimension_fields(x, y):
+    """Find expressions wherever the operation stores them, including nested extents."""
+
+    def walk(a, b, path):
+        if isinstance(a, dict) and isinstance(b, dict):
+            for key in a:
+                if key in b and key not in (
+                    "name",
+                    "id",
+                    "param",
+                    "type",
+                    "body",
+                    "bodies",
+                    "component",
+                    "sketch",
+                    "profiles",
+                ):
+                    yield from walk(a[key], b[key], path + (key,))
+        elif isinstance(a, list) and isinstance(b, list) and len(a) == len(b):
+            for i, (u, v) in enumerate(zip(a, b)):
+                yield from walk(u, v, path + (i,))
+        elif (
+            a != b
+            and isinstance(a, str)
+            and (LITERAL.fullmatch(a) or re.fullmatch(r"(?:abs\(d\d+\)|d\d+)", a))
+        ):
+            yield path, a, b
+
+    yield from walk(x, y, ())
+
+
 def plan_part(f, b):
     original = f / "input.f3d"
     check(
@@ -50,10 +83,30 @@ def plan_part(f, b):
     base = b / "normalized.sc"
     src = b / "source.sc"
     neutral = f / "baseline.sc"
-    run(INSPECT, neutral if neutral.is_file() else f / "model.sc", base)
+    baseline = neutral if neutral.is_file() else f / "model.sc"
+    protected = read(f / "fusion.json").get("timeline", {}).get("replayed")
+    owner = {}
+    source_history = None
+    if protected:
+        from history_engine import digest
+
+        graph = read(f / "history.json")
+        if graph["summary"]["audited"]:
+            source_history = read(f / "original.json")["history"]
+            owner = {
+                n["ids"][0]: n["index"] for n in graph["nodes"] if len(n["ids"]) == 1
+            }
+
+        check(
+            graph["baseline"] == digest(baseline),
+            "受取時の履歴が変更されました。",
+        )
+    run(INSPECT, baseline, base)
     old, now = document(base), document(src)
+    assembly = bool(old.get("occurrences") and protected)
     check(
-        not old.get("occurrences") and not now.get("occurrences"),
+        old.get("occurrences") == now.get("occurrences")
+        and (assembly or not old.get("occurrences")),
         "部品の構成が変わりました。",
     )
     from solid import prepare_features
@@ -61,6 +114,7 @@ def plan_part(f, b):
     count = len(old["features"])
     check(count <= len(now["features"]), "元の履歴が削除されました。")
     additions = now["features"][count:]
+    check(not assembly or not additions, "組立への加工追加はまだ反映できません。")
     prepare_features(additions, now)
     check(not any(x.get("component") for x in additions), "別部品の追加加工です。")
     before = numbers(base)
@@ -92,58 +146,81 @@ def plan_part(f, b):
             "寸法の単位を確認してください。",
         )
         put(name, after[name]["value"])
+        if protected:
+            # Keep parameter dependencies instead of silently baking evaluated values.
+            check(
+                isinstance(p["expr"], str)
+                and len(p["expr"]) <= 2048
+                and re.fullmatch(r"[\w.+*/() ^%-]+", p["expr"]),
+                "F3D で確認できない寸法式です。",
+            )
+            changes[name]["expression"] = p["expr"]
         commands.append(("parameters.change", dict(name=name, expression=p["expr"])))
     for x, y in zip(old["features"], now["features"]):
+        if x.get("name") != y.get("name") and x["id"] in owner:
+            label = y.get("name", "")
+            check(label.strip() and len(label) <= 200, "加工名を確認してください。")
+            source_history[owner[x["id"]]][0] = label
+            commands.append(("timeline.rename", dict(feature=x["id"], name=label)))
         check(x["type"] == y["type"] and x["id"] == y["id"], "加工の順序が異なります。")
-        for key in ("distance", "taper", "radius", "height", "diameter"):
-            k = "extent" if "extent" in x and key in ("distance", "taper") else None
-            u, v = (x.get(k, {}), y.get(k, {})) if k else (x, y)
-            if key not in u or u[key] == v.get(key):
-                continue
-            match = re.fullmatch(r"(?:abs\((d\d+)\)|(d\d+))", str(u[key]))
+        patch = {}
+        for path, old_value, new_value in dimension_fields(x, y):
+            key = path[0]
+            match = re.fullmatch(r"(?:abs\((d\d+)\)|(d\d+))", old_value)
             val = re.fullmatch(
-                r"\s*([+-]?(?:\d+\.?\d*|\.\d+))\s*(mm|deg)?\s*", str(v.get(key))
+                r"\s*([+-]?(?:\d+\.?\d*|\.\d+))\s*(mm|deg)?\s*", str(new_value)
             )
-            if (
-                not match
-                and val
-                and val[2] in (None, "mm")
-                and (x["type"], key) in {("fillet", "radius"), ("chamfer", "distance")}
-            ):
-                literal = re.fullmatch(r"([0-9.]+)\s*mm", str(u[key]))
-                check(literal and float(val[1]) > 0, "加工寸法を確認してください。")
+            check(val, "この寸法は式で制御されています。")
+            value = float(val[1])
+            if match:
+                name = match[1] or match[2]
+                check(
+                    name in before and val[2] in (None, before[name]["unit"]),
+                    "元寸法を特定できません。",
+                )
+                if match[1]:
+                    check(value > 0, "長さは正の値にしてください。")
+                    value = math.copysign(value, before[name]["value"])
+                put(name, value)
+            else:
+                literal = LITERAL.fullmatch(old_value)
+                check(
+                    literal and val[2] in (None, literal[2]) and math.isfinite(value),
+                    "加工寸法を確認してください。",
+                )
                 selector = dict(
                     name=re.sub(r" \(\d+\)$", "", x["name"]),
                     type=x["type"].capitalize() + "Feature",
                 )
-                changes["feature-" + str(x["id"])] = dict(
-                    unit="mm",
-                    base=float(literal[1]) / 10,
-                    target=float(val[1]) / 10,
+                if x["id"] in owner:
+                    index = owner[x["id"]]
+                    selector.update(
+                        index=index, type=source_history[index][1].split("::")[-1]
+                    )
+                else:
+                    check(
+                        (x["type"], key)
+                        in {("fillet", "radius"), ("chamfer", "distance")},
+                        "加工寸法の対応を確認できません。",
+                    )
+                scale = 10 if literal[2] == "mm" else 180 / math.pi
+                changes[f"feature-{x['id']}-{len(changes)}"] = dict(
+                    unit=literal[2],
+                    base=float(literal[1]) / scale,
+                    target=value / scale,
                     feature=selector,
                 )
-                commands.append(
-                    ("timeline.edit", dict(feature=x["id"], set={key: v[key]}))
-                )
-                continue
-            check(match and val, "この寸法は式で制御されています。")
-            name = match[1] or match[2]
-            check(
-                name in before and val[2] in (None, before[name]["unit"]),
-                "元寸法を特定できません。",
-            )
-            value = float(val[1])
-            if match[1]:
-                check(value > 0, "長さは正の値にしてください。")
-                value = math.copysign(value, before[name]["value"])
-            put(name, value)
-            commands.append(
-                (
-                    "timeline.edit",
-                    dict(feature=x["id"], set={k: v} if k else {key: v[key]}),
-                )
-            )
-    check(changes or additions, "元の寸法に対応する変更がありません。")
+            # Rebuild only changed dimension leaves. Other edits must still fail the independent replay.
+            if len(path) == 1:
+                patch[key] = new_value
+            else:
+                target = patch.setdefault(key, deepcopy(x[key]))
+                for index in path[1:-1]:
+                    target = target[index]
+                target[path[-1]] = new_value
+        if patch:
+            commands.append(("timeline.edit", dict(feature=x["id"], set=patch)))
+    check(changes or additions or protected, "元の寸法に対応する変更がありません。")
     replay = b / "replayed.sc"
     run(commands + INSPECT, base, replay)
     expected = document(replay)
@@ -187,6 +264,8 @@ def plan_part(f, b):
         b / "part.json",
         dict(
             changes=changes,
+            history=source_history,
+            assembly=assembly,
             before=shape(base),
             after=shape(src),
             additions=additions,

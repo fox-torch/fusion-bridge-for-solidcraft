@@ -573,8 +573,29 @@ def fetch_cloud(version, trail, *, progress=lambda _: None, cancelled=lambda: Fa
         )
         return candidate
 
+    # Try the entire timeline before selecting any legacy partial editor or shape route.
+    candidate = None
+    if not part and src.get("native") and not src["linked"] and a["history"]:
+        progress("全加工を SolidCraft で再計算中")
+        from offline_parts import replay_assembly
+
+        try:
+            candidate = replay_assembly(f, src)
+        except (
+            ValueError,
+            RuntimeError,
+            KeyError,
+            OSError,
+            subprocess.SubprocessError,
+        ) as exc:
+            (f / "history-fallback.txt").write_text(str(exc)[:600])
+    if cancelled():
+        return
     try:
-        if part:
+        if candidate:
+            f = candidate
+            large = False
+        elif part:
             convert(f, part)
             check(
                 part.get("importedBodies") == a["stats"]["bodies"],

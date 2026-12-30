@@ -329,6 +329,17 @@ def summary(path, f, rec, other=None):
     lines = [
         f"SC 加工 {len(features) - base}　取込形状 {base}　ジョイント {n}　外部参照 {count}"
     ]
+    timeline = info.get("timeline", {})
+    if timeline.get("total"):
+        source = "Fusion 履歴" if timeline["audited"] else "F3D 変換記録"
+        status = "再計算済み" if timeline["replayed"] else "一部未検証"
+        lines.append(
+            f"受取時の{source}とSC加工の対応　{timeline['matched']} / {timeline['total']} 件　{status}"
+        )
+        if timeline.get("profiles"):
+            lines.append(
+                f"輪郭の対応は {timeline['profiles']} 件未確認です。編集後の形状を確認してください。"
+            )
     if info.get("geometryMode") == "solid":
         stats = info.get("stats", {})
         lines.append(

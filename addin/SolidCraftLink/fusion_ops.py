@@ -236,6 +236,12 @@ def dispatch(app, base, p):
             d = design(doc)
             expand(d)
             dump(folder / "dimensions.json", dimensions(d))
+            if p.get("withHistory"):
+                require(
+                    not doc.isSaved and not doc.documentReferences.count,
+                    "独立した F3D が必要です。",
+                )
+                dump(folder / "original.json", audit(d))
             return stats(d)
         finally:
             doc.close(False)
@@ -1454,6 +1460,11 @@ def read_snapshot(app, folder, p):
             dump(folder / "cloud-audit.json", source)
             return source["stats"]
         dump(folder / "original.json", source)
+        if source["history"] and not doc.documentReferences.count:
+            try:
+                dump(folder / "dimensions.json", dimensions(d))
+            except Exception as exc:
+                dump(folder / "dimensions-error.json", type(exc).__name__)
         part = None
         if (
             p.get("part")
@@ -3374,12 +3385,25 @@ def edit_part(app, folder, p):
         require(
             not doc.isSaved
             and not doc.documentReferences.count
-            and not d.rootComponent.allOccurrences.count,
-            "独立部品を選択してください。",
+            and (not d.rootComponent.allOccurrences.count or job.get("assembly")),
+            "外部参照のない設計を選択してください。",
         )
         before = audit(d)
         require(before["history"], "元の履歴がありません。")
         verify_solids(d, job["before"])
+        if job.get("history"):
+            expected = job["history"]
+            require(
+                [item[1:] for item in expected]
+                == [item[1:] for item in before["history"]],
+                "元の加工順序または状態が異なります。",
+            )
+            for i, (a, b) in enumerate(zip(before["history"], expected)):
+                if a[0] != b[0]:
+                    # The archive reader can localize even default sketch names.
+                    d.timeline.item(i).entity.name = b[0]
+            before = audit(d)
+            require(before["history"] == expected, "加工名を復元できません。")
 
         def parameter(design, name, info):
             v = require(
@@ -3406,7 +3430,12 @@ def edit_part(app, folder, p):
                     if (
                         owner
                         and owner.objectType == "adsk::fusion::" + feat["type"]
-                        and safe_attr(owner, "name") == feat["name"]
+                        and (
+                            safe_attr(safe_attr(owner, "timelineObject"), "index")
+                            == feat["index"]
+                            if "index" in feat
+                            else safe_attr(owner, "name") == feat["name"]
+                        )
                     ):
                         candidates.append(q.name)
                 require(
@@ -3424,7 +3453,12 @@ def edit_part(app, folder, p):
                 "元寸法が異なります。" + name,
             )
         for name, info in job["changes"].items():
-            parameter(d, name, info).value = info["target"]
+            param = parameter(d, name, info)
+            if info.get("expression"):
+                param.expression = info["expression"]
+                info["applied"] = param.expression
+            else:
+                param.value = info["target"]
         require(d.computeAll(), "再計算に失敗しました。")
 
         if job.get("additions"):
@@ -3465,7 +3499,16 @@ def edit_part(app, folder, p):
                     math.isclose(v.value, info["target"], abs_tol=1e-7),
                     "再計算後に寸法が一致しません。" + name,
                 )
+                if info.get("applied"):
+                    require(
+                        v.expression == info["applied"], "寸法式が変わりました。" + name
+                    )
                 values[name] = v.value
+            if job.get("assembly"):
+                for field in ("joints", "groups", "occ"):
+                    require(
+                        a[field] == before[field], "組立の状態が変わりました。" + field
+                    )
             verify_solids(reloaded, job["after"])
             return values
 

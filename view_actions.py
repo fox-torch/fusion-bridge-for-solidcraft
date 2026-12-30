@@ -37,6 +37,32 @@ def transfer(job, requests, locations, local, allow):
 
             progress("確認中")
             try:
+                if operation == "recompute":
+                    from offline_parts import replay_copy
+                    from cloud_library import fusion_running
+
+                    rel = sync.validated(row.path)
+                    db = read(sync.BINDING)
+                    check(
+                        sync.projects().get(rel) == row.f
+                        and not db["files"].get(rel, {}).get("cloud", {}).get("head"),
+                        "受取元の設計を確認してください。",
+                    )
+                    f = replay_copy(
+                        row.f,
+                        session.connect if allow or fusion_running() else None,
+                        progress,
+                        job.cancelled,
+                    )
+                    if not f or job.cancelled():
+                        break
+                    dest = library.place(f, list(Path(rel).parent.parts))
+                    new = sync.entry(dest, f)
+                    new.update(detached=True, localOnly=True, fromProject=row.f.name)
+                    db["files"][sync.validated(dest)] = new
+                    sync.store(db)
+                    completed.append((row, dest))
+                    continue
                 if operation == "measure":
                     from design_history import geometry
                     from auto_export import digest
