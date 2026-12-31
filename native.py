@@ -51,6 +51,20 @@ def changes_for(f, path):
         x["transform"] = y["transform"]
     edits = dict(cuts=[], motion=[], names=[], offsets=[], poses=targets)
     lines = []
+    from assembly_timeline import edits as inline_edits
+
+    inline = inline_edits(f, old, now)
+    if inline.get("moves") or inline.get("extrusions") or inline.get("circles"):
+        edits["inline"] = inline
+        if inline.get("circles"):
+            lines.append(f"スケッチの直径 {len(inline['circles'])} 件")
+        if inline.get("moves"):
+            lines.append(
+                "取付面が移動する場合は、剛性ジョイントのオフセットを補正して部品配置を維持します。"
+            )
+        lines.append(
+            f"組立内の移動 {len(inline['moves'])} 件、押し出し {len(inline['extrusions'])} 件"
+        )
     _, joints, parameters = inspect(path)
     typed = {p["name"]: p for p in parameters}
     lookup = {x["id"]: x for x in joints["joints"]}
@@ -185,7 +199,48 @@ def confirm_edit(b, embed):
         and all(x[1] == "adsk::fusion::Snapshot" and x[3] == 0 for x in extra),
         "履歴の順序または状態が変わりました。",
     )
+    adjustments = []
+    if (b / "attachment-offsets.json").exists():
+        adjustments = read(b / "attachment-offsets.json")
+        touched = {
+            k
+            for move in changes.get("inline", {}).get("moves", [])
+            for k in move["owners"]
+        }
+        allowed = {
+            j["name"]
+            for j in before["joints"]
+            if not j["path"]
+            and j["type"] == "rigid"
+            and not j["suppressed"]
+            and (j["a"] in touched or j["b"] in touched)
+        }
+        check(
+            not changes["offsets"] and all(x["name"] in allowed for x in adjustments),
+            "対象外のジョイント補正があります。",
+        )
+        changes["offsets"].extend(adjustments)
     expected = dict(before["lengths"])
+    diameters = changes.get("inline", {}).get("circles", [])
+    if diameters:
+        dims = read(b / "inline-circles.json")
+        for item in diameters:
+            record = dims[str(item["index"])]
+            if record:
+                key, factor = record
+                check(
+                    near(expected[key] * factor, item["base"]),
+                    "直径の元寸法が異なります。",
+                )
+                expected[key] = item["target"] / factor
+    extrusions = changes.get("inline", {}).get("extrusions", [])
+    if extrusions:
+        lengths = read(b / "inline-lengths.json")
+        check(len(lengths) == len(extrusions), "押し出しの対応が重複しています。")
+        for row in extrusions:
+            key = lengths[str(row["index"])]
+            check(near(expected[key], row["base"]), "押し出しの元寸法が異なります。")
+            expected[key] = row["target"]
     for item in changes["offsets"]:
         expected[before["offsetNames"][item["name"]]] += item["delta"]
     for v in changes["cuts"]:
@@ -258,7 +313,71 @@ def confirm_edit(b, embed):
             old.remove(pair[0])
             new.remove(pair[1])
     if not changes["cuts"]:
-        check(before["bodies"] == after["bodies"], "移動中に形状が変わりました。")
+        scales = {
+            owner: ex["target"] / ex["base"]
+            for ex in extrusions
+            for owner in ex["owners"]
+        }
+        for item in diameters:
+            for owner in item["owners"]:
+                scales[owner] = (
+                    scales.get(owner, 1) * (item["target"] / item["base"]) ** 2
+                )
+        shifts = {}
+        for move in changes.get("inline", {}).get("moves", []):
+            start_matrix, end_matrix = (
+                np.asarray(move[k]).reshape(4, 4) for k in ("base", "target")
+            )
+            for owner in move["owners"]:
+                if not near(start_matrix[:3, :3], end_matrix[:3, :3]):
+                    shifts[owner] = None
+                elif shifts.get(owner, 0) is not None:
+                    shifts[owner] = shifts.get(owner, 0) + 10 * (
+                        end_matrix[:3, 3] - start_matrix[:3, 3]
+                    )
+        check(
+            before["bodies"].keys() == after["bodies"].keys(),
+            "ボディの構成が異なります。",
+        )
+        for owner, rows in before["bodies"].items():
+            current = after["bodies"][owner]
+            if owner in scales:
+                check(
+                    len(rows) == len(current) == 1
+                    and math.isclose(
+                        rows[0]["volume"] * scales[owner],
+                        current[0]["volume"],
+                        rel_tol=1e-5,
+                        abs_tol=0.001,
+                    ),
+                    "押し出し後の体積が異なります。",
+                )
+                continue
+            if owner not in shifts:
+                check(
+                    len(rows) == len(current)
+                    and all(
+                        near(a["box"], b["box"])
+                        and near(a["volume"], b["volume"], 1e-5)
+                        for a, b in zip(rows, current)
+                    ),
+                    "対象外のボディが変化しました。",
+                )
+                continue
+            check(
+                len(rows) == len(current) == 1
+                and near(rows[0]["volume"], current[0]["volume"], 0.001),
+                "移動したボディの体積が異なります。",
+            )
+            if shifts[owner] is not None:
+                check(
+                    near(
+                        np.asarray(rows[0]["box"]) + shifts[owner],
+                        current[0]["box"],
+                        0.001,
+                    ),
+                    "移動後の外形が異なります。",
+                )
     check(
         before["occ"].keys() == after["occ"].keys() == changes["poses"].keys(),
         "部品の構成が異なります。",
@@ -281,6 +400,7 @@ def confirm_edit(b, embed):
         sourceSHA256=digest(b / "source.sc"),
         designSHA256=digest(b / "design.f3d"),
         snapshotCount=len(extra),
+        attachmentOffsets=adjustments,
         verified=True,
     )
 

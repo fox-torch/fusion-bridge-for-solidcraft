@@ -88,4 +88,29 @@ with (
     assert w.refresh.get_label() == "一覧を更新"
     w.visit_folder("テストハブ")
     assert w.refresh.get_label() == "ハブを更新"
+    sample = dict(
+        operations=[
+            dict(
+                index=0,
+                name="Move",
+                type="MoveFeature",
+                dimensions=[],
+                links=[],
+                features=[],
+                suppressed=False,
+            )
+        ],
+        unassigned=[],
+        canUpgrade=True,
+    )
+
+    def answer(dialog):
+        button = dialog.get_widget_for_response(1002)
+        assert (
+            button and button.get_sensitive() and button.get_label() == "組立全体で編集"
+        )
+        return 1002
+
+    with patch.object(ribbon.G.Dialog, "run", answer):
+        assert w.operation_dialog("Assembly", sample, False, True) == "upgrade"
     w.destroy()

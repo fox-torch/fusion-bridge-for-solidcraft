@@ -718,11 +718,7 @@ def import_assembly(
 ):
     out = f / "repaired.sc"
     ok = False
-    if (
-        src["native"]
-        and (f / "base.f3d").stat().st_size < 12 * 1024**2
-        and (LIB / "dutchman").exists()
-    ):
+    if src["native"] and (LIB / "dutchman").exists():
         try:
             subprocess.run(
                 [
@@ -731,7 +727,7 @@ def import_assembly(
                     "base.f3d",
                     "dutch.sc",
                     "--preset",
-                    "standard",
+                    "full",
                     "--threads",
                     "1",
                     "--yes",

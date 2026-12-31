@@ -1380,26 +1380,34 @@ class Library(G.Window):
 
         linked = sum(map(current, ops))
         past = sum(bool(x.get("frame")) and not current(x) for x in ops)
-        copies = {str(x["index"] + 1) for x in ops if x.get("frame", {}).get("copy")}
+        from operation_catalog import status
+
+        copies = {str(x["index"] + 1) for x in ops if x.get("inline")}
         pending = {
-            str(x["index"] + 1) for x in ops if not current(x) and not x.get("frame")
+            str(x["index"] + 1)
+            for x in ops
+            if status(x)
+            in ("パラメータのみ", "操作時点のみ", "未変換", "取込形状", "メッシュ")
         }
-        if data.get("canInspect"):
-            scan = dialog.add_button("過去の操作も照合", 1001)
+        if data.get("canInspect") and not data.get("fresh"):
+            scan = dialog.add_button("加工の前後を照合", 1001)
             scan.set_tooltip_text(
-                "未保存の複製で、削除前の部品とメッシュの元形状を照合します。大きい設計では数分かかります。"
+                "Fusion の未保存の複製で操作時点の形状を照合します。大きな設計では数分かかります。"
             )
-        branch = dialog.add_button("操作を SC に切り出す", 1002) if copies else None
+        branch = (
+            dialog.add_button("組立全体で編集", 1002)
+            if data.get("canUpgrade")
+            else None
+        )
         if branch:
-            branch.set_sensitive(False)
             branch.set_tooltip_text(
-                "該当する部品・配置・スケッチだけを別の SC に作成します。元の設計には反映されません。"
+                "受取時の全体を複製し、照合できた加工を元の部品の履歴に展開します。受取後の編集は含みません。"
             )
         total = sum(len(x["dimensions"]) for x in ops)
         area.add(label(title, "heading"))
         area.add(
             label(
-                f"操作 {len(ops)} 件　現在の SC に対応 {linked} 件　過去の状態を確認 {past} 件　未照合 {len(ops) - linked - past} 件　寸法 {total} 件（ほか未確認 {len(data['unassigned'])} 件）"
+                f"操作 {len(ops)} 件　SC と紐付け済み {linked} 件　過去の状態を確認 {past} 件　未照合 {len(ops) - linked - past} 件　寸法 {total} 件（ほか未確認 {len(data['unassigned'])} 件）"
             )
         )
         if data.get("localFields"):
@@ -1409,7 +1417,16 @@ class Library(G.Window):
         elif available:
             note = "保存済みの対応を表示しています。寸法を編集するには「今回だけ Fusion の起動を許可」を選んで開き直してください。"
         else:
-            note = "参照専用です。外部参照を含む設計は、参照先の設計を個別に選択してください。"
+            note = "参照専用です。加工の再照合には「今回だけ Fusion の起動を許可」を選んでください。"
+        if branch:
+            note = "「組立全体で編集」で受取時の全体を複製します。確認済みの加工だけを展開します。受取後の変更は含みません。"
+        elif copies:
+            note = "組立内の加工は SolidCraft の履歴で編集できます。紐付け件数には配置や参照専用の操作も含まれます。"
+        if data.get("fresh"):
+            note = "元の F3D から全体を新たに解析します。受取後の変更は含みません。"
+            if data.get("detach"):
+                note = "指定版の複製で外部参照を独立化して解析します。参照先には保存しません。"
+            branch.set_tooltip_text(note)
         area.add(label(note, "small"))
         search = G.SearchEntry()
         search.set_placeholder_text("操作名・種類・寸法名・対応先で検索")
@@ -1418,21 +1435,72 @@ class Library(G.Window):
         filters = G.ComboBoxText()
         for item in (
             "すべての操作",
-            f"切り出せる操作（{len(copies)}）",
+            f"組立内に展開（{len(copies)}）",
             "編集できる寸法",
-            f"未照合（{len(pending)}）",
+            f"加工未変換（{len(pending)}）",
         ):
             filters.append_text(item)
         filters.set_active(0)
-        pack(bar, search, filters)
-        area.add(bar)
-        if copies:
-            area.add(
-                label(
-                    "切り出しは独立した SC を作ります。元の設計に変更は戻りません。位置記録は受取時の形状に適用し、拘束は外します。",
-                    "small",
-                )
+        solidify = G.CheckButton(
+            label="メッシュも照合し、確認できた形状を STEP に置換（数分）"
+        )
+        if data.get("canSolidify"):
+            solidify.set_active(
+                not any(x["type"] in ("MoveFeature", "ExtrudeFeature") for x in ops)
             )
+            area.add(solidify)
+        catalog = G.Button(label="全操作の対応一覧")
+
+        def show_catalog(*_):
+            from operation_catalog import audit, installed
+
+            report = G.Dialog(
+                title="Fusion の操作と SolidCraft のコマンド",
+                transient_for=dialog,
+                modal=True,
+            )
+            report.add_button("閉じる", G.ResponseType.CLOSE)
+            report.set_default_size(870, 560)
+            content = report.get_content_area()
+            try:
+                rows = audit(data, *installed(details=True))
+                content.add(
+                    label(
+                        f"{len(rows)} 種類　件数は履歴単位です。曲線・拘束などの内訳は候補のみです。候補は変換や書き戻しを保証しません。",
+                        "small",
+                    )
+                )
+                view = G.TreeView()
+                items = G.ListStore(str, int, str, str)
+                for row in sorted(rows, key=lambda x: -x["count"]):
+                    items.append(
+                        [
+                            row["type"],
+                            row["count"],
+                            " / ".join(f"{k} {v}" for k, v in row["states"].items()),
+                            row["command"] or "—",
+                        ]
+                    )
+                view.set_model(items)
+                for i, text in enumerate(
+                    ["Fusion 操作", "件数", "この設計での対応", "SC 候補"]
+                ):
+                    column = G.TreeViewColumn(text, G.CellRendererText(), text=i)
+                    column.set_sort_column_id(i)
+                    view.append_column(column)
+                scroll = G.ScrolledWindow()
+                scroll.set_vexpand(True)
+                scroll.add(view)
+                content.add(scroll)
+            except Exception as exc:
+                content.add(label("一覧を取得できません。" + str(exc), "small"))
+            report.show_all()
+            report.run()
+            report.destroy()
+
+        catalog.connect("clicked", show_catalog)
+        pack(bar, search, filters, catalog)
+        area.add(bar)
         store = G.ListStore(str, str, str, str, str, str, bool, str)
         rows = []
         for op in ops:
@@ -1453,6 +1521,7 @@ class Library(G.Window):
                     state = dim["scParam"] + (
                         "　" + state if links or dim.get("paths") else ""
                     )
+                state = status(op) + "　" + state
                 name = dim.get("name", "")
                 expr = dim.get("expr") or ""
                 enabled = bool(
@@ -1538,13 +1607,6 @@ class Library(G.Window):
         def select(*_):
             current[0] = None
             _, it = selection.get_selected()
-            if branch:
-                number = store[it][0] if it is not None else ""
-                frame = (
-                    ops[int(number) - 1].get("frame", {}) if number.isdigit() else {}
-                )
-                branch.set_label(frame.get("copy", "操作") + "を SC に切り出す")
-                branch.set_sensitive(bool(frame.get("copy")) and not edits)
             enabled = it is not None and store[it][6]
             tag.set_text(store[it][4] if enabled else "参照専用")
             entry.set_sensitive(enabled)
@@ -1563,7 +1625,7 @@ class Library(G.Window):
             else:
                 edits[key] = value
             if branch:
-                branch.set_sensitive(False)
+                branch.set_sensitive(not edits)
             inspect = dialog.get_widget_for_response(1001)
             if inspect:
                 inspect.set_sensitive(not edits)
@@ -1596,9 +1658,9 @@ class Library(G.Window):
             if response == 1001 and not edits:
                 return "inspect"
             if response == 1002 and not edits:
-                _, it = selection.get_selected()
-                if it is not None:
-                    return (int(store[it][0]) - 1,)
+                if data.get("fresh"):
+                    return "fresh"
+                return "shapes" if solidify.get_active() else "upgrade"
             if response == G.ResponseType.OK and editable:
                 return edits
         finally:

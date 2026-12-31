@@ -67,6 +67,7 @@ def duplicate(
             "model.link.json",
             "dutchman.json",
             "history.json",
+            "inline.json",
             "dimensions.json",
             "targets.json",
             "root.step",
@@ -164,7 +165,11 @@ def export(f, b, connect, progress, force_shape=False):
         raise ValueError(
             "外部参照を含むため自動出力を止めました。参照先は変更していません。"
         )
-    protected = info.get("timeline", {}).get("replayed") or info.get("operationCopy")
+    protected = (
+        info.get("timeline", {}).get("replayed")
+        or info.get("operationCopy")
+        or (f / "inline.json").exists()
+    )
     frame_history = info.get("operationFrame", {}).get("replayed", False)
     errors = []
     mode = None

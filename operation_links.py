@@ -169,6 +169,10 @@ def operation_map(audit, dimensions, targets, model, graph, mapping):
         alias = re.fullmatch(r"F(\d+)_[a-zA-Z]+_(d\d+)", name)
         if alias:
             aliases[int(alias[1]) - 1, alias[2]].append(name)
+    references = defaultdict(list)
+    for fid, feature in by_id.items():
+        for param, path in param_paths(feature, params):
+            references[param].append(dict(feature=fid, path=path))
     for op in ops:
         typ, name = op["type"], op["name"]
         meta = targets.get(str(op["index"]), {})
@@ -182,6 +186,7 @@ def operation_map(audit, dimensions, targets, model, graph, mapping):
             choices = aliases[op["index"], parameter]
             if len(choices) == 1:
                 item["scParam"] = choices[0]
+                item["paths"] = references[choices[0]]
             elif item["paths"]:
                 item["scParam"] = parameter
             item["driven"] = any(
@@ -462,7 +467,16 @@ def edit_copy(f, stage, edits, progress, cancelled):
 
 
 def scan_linked(
-    f, version, hub, session, progress, cancelled, *, inspect_stage=None, owned=None
+    f,
+    version,
+    hub,
+    session,
+    progress,
+    cancelled,
+    *,
+    inspect_stage=None,
+    owned=None,
+    independent=False,
 ):
     """Inspect a pinned assembly without exporting, resolving to latest or saving it."""
     from link import BASE
@@ -488,12 +502,15 @@ def scan_linked(
         rpc("version_hub", fromHub=active, toHub=hub, owner=owner, timeout=120)
         switched = True
     try:
+        if inspect_stage is not None and independent:
+            progress("指定版の外部参照を未保存のアセンブリ内で独立化中")
+            rpc("standalone_source", project=stage.name, version=version, timeout=2400)
+            return stage
         if inspect_stage is not None:
-            from operation_frames import collect, candidates
+            from operation_frames import collect
+            from assembly_timeline import indices
 
-            collect(
-                stage, candidates(inventory(f, stage)), progress, cancelled, version
-            )
+            collect(stage, indices(inventory(f, stage)), progress, cancelled, version)
             return stage
 
         def observe():
@@ -537,19 +554,46 @@ def scan_linked(
             rpc("version_hub", fromHub=hub, toHub=active, owner=owner, timeout=120)
 
 
-def library_map(f, scan=None):
-    """Reuse only a read-only, revision-specific index for the same SC baseline."""
+def index_location(f):
     from auto_export import digest
     from link import LIB
 
     info = read(f / "fusion.json")
     reference = f / ("baseline.sc" if (f / "baseline.sc").is_file() else "model.sc")
     cache = LIB / "operation-index" / (f.name + ".json")
-    key = dict(version=info.get("version"), model=digest(reference), schema=3)
+    key = dict(version=info.get("version"), model=digest(reference), schema=4)
+    return cache, key
+
+
+def save_index(f, data):
+    cache, key = index_location(f)
+    cache.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
+    write(cache, dict(key=key, data=data))
+
+
+def library_map(f, scan=None):
+    cache, key = index_location(f)
     previous = None
     if cache.is_file():
         try:
             previous = read(cache)
+            if previous["key"] == dict(key, schema=3):
+                # Older caches still hold correctly scoped STEP assets. Re-index
+                # expressions from the exact matching baseline before reusing them.
+                doc = document(
+                    f / ("baseline.sc" if (f / "baseline.sc").is_file() else "model.sc")
+                )
+                refs = defaultdict(list)
+                names = {row["name"] for row in doc.get("params", [])}
+                for feature in doc.get("features", []):
+                    for name, path in param_paths(feature, names):
+                        refs[name].append(dict(feature=feature["id"], path=path))
+                for op in previous["data"]["operations"]:
+                    for dim in op["dimensions"]:
+                        param = dim.get("scParam", "")
+                        if re.fullmatch(r"F\d+_[a-zA-Z]+_d\d+", param):
+                            dim["paths"] = refs[param]
+                previous["key"] = key
             previous = previous["data"] if previous["key"] == key else None
             if not scan and previous:
                 return previous
@@ -576,16 +620,20 @@ def library_map(f, scan=None):
                 bind(data, read(asset(data, "frames.json")))
             except (OSError, ValueError, KeyError, RuntimeError):
                 data.pop("assets", None)
+    if (f / "inline.json").exists():
+        from assembly_timeline import bind as bind_assembly
+
+        bind_assembly(data, read(f / "inline.json"), document(f / "baseline.sc"))
     if scan:
-        cache.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
-        write(cache, dict(key=key, data=data))
+        save_index(f, data)
     return data
 
 
 def review_copy(f, row, scope, job, session, progress, allow):
     from cloud_library import fusion_running
 
-    from operation_frames import candidates, collect, branch
+    from operation_frames import collect
+    from assembly_timeline import indices, upgrade, eligible, wholly_mesh
 
     owned = not fusion_running()
     available = bool(archive(f))
@@ -614,7 +662,15 @@ def review_copy(f, row, scope, job, session, progress, allow):
                     for dim in op["dimensions"]:
                         if dim["name"] in fields:
                             dim["expr"] = expressions[fields[dim["name"]]]
-            data["canInspect"] = bool(stage and not inspected and candidates(data))
+            data["canInspect"] = bool(stage and not inspected and indices(data))
+            data["fresh"] = bool(stage and audit_at(stage).get("occ"))
+            data["detach"] = data["fresh"] and not available
+            data["canUpgrade"] = data["fresh"] or eligible(f, data)
+            data["canSolidify"] = (
+                not data["fresh"]
+                and data["canUpgrade"]
+                and any(wholly_mesh(op) for op in data["operations"])
+            )
             edits = job.review_operations(
                 row.name, data, bool(fields or (available and stage)), available
             )
@@ -625,7 +681,7 @@ def review_copy(f, row, scope, job, session, progress, allow):
                 session.active = False
                 session.connect(not available)
             if available:
-                collect(stage, candidates(inventory(f, stage)), progress, job.cancelled)
+                collect(stage, indices(inventory(f, stage)), progress, job.cancelled)
             else:
                 scan_linked(
                     f,
@@ -640,8 +696,39 @@ def review_copy(f, row, scope, job, session, progress, allow):
             if job.cancelled():
                 return
             inspected = True
-        if isinstance(edits, tuple) and not job.cancelled():
-            return branch(f, data, edits[0], progress, job.cancelled)
+        if edits == "fresh" and not job.cancelled():
+            check(stage and data["fresh"], "元のアセンブリを開き直してください。")
+            if not available:
+                scan_linked(
+                    f,
+                    row.version,
+                    scope["hub"],
+                    session,
+                    progress,
+                    job.cancelled,
+                    inspect_stage=stage,
+                    owned=owned,
+                    independent=True,
+                )
+            session.connect(False)
+            return fresh_assembly(
+                stage / "input.f3d",
+                row.name,
+                progress,
+                job.cancelled,
+                expected=audit_at(stage),
+            )
+        if edits in ("upgrade", "shapes") and not job.cancelled():
+            from whole import copy_context
+
+            return upgrade(
+                f,
+                data,
+                progress,
+                job.cancelled,
+                shapes=edits == "shapes",
+                context=copy_context if read(f / "fusion.json").get("four") else None,
+            )
         if not edits or job.cancelled():
             return
         if fields:
@@ -719,3 +806,135 @@ def edit_sc(f, fields, edits, path, progress, cancelled):
         target = path.with_name(safe(path.stem) + "（寸法変更）.sc")
         new, _ = duplicate(target, f, source=out, exact=True)
         return new
+
+
+def fresh_assembly(source, name, progress, cancelled, *, expected=None):
+    """Start only from an independent F3D. No project metadata or previous conversion."""
+    from auto_export import digest
+    from assembly import mesh_source, repair, verify_solids
+    from assembly_timeline import indices, upgrade
+    from operation_frames import collect
+
+    work = new_project()
+    keep = False
+    try:
+
+        def observe():
+            if cancelled():
+                (work / "receive.stop").touch(exist_ok=True)
+
+        def proceed():
+            check(not cancelled(), "読み込みを中止しました。")
+
+        progress("F3D の履歴と構成を新たに読み取り中")
+        proceed()
+        local = work / "input.f3d"
+        shutil.copyfile(source, local)
+        sha = digest(local)
+        check(sha == digest(source), "読込中に元データが変わりました。")
+        rpc("operation_scan", project=work.name)
+        original = audit_at(work)
+        check(original.get("occ"), "アセンブリを選択してください。")
+        if expected:
+            from native import near
+
+            check(
+                original["occ"].keys() == expected["occ"].keys()
+                and all(
+                    n == expected["occ"][key][0] and near(pose, expected["occ"][key][1])
+                    for key, (n, pose) in original["occ"].items()
+                )
+                and original["stats"]["bodies"] == expected["stats"]["bodies"]
+                and [
+                    (j["type"], j["a"], j["b"], j["suppressed"])
+                    for j in original["joints"]
+                ]
+                == [
+                    (j["type"], j["a"], j["b"], j["suppressed"])
+                    for j in expected["joints"]
+                ]
+                and original["groups"] == expected["groups"],
+                "独立化後の形状・配置・拘束を照合できません。",
+            )
+        proceed()
+        shutil.copyfile(local, work / "base.f3d")
+        meta = dict(
+            name=name,
+            assembly=True,
+            native=True,
+            linked=False,
+            sourceSHA256=sha,
+            warnings=[],
+        )
+        write(work / "source.json", meta)
+        progress("全コンポーネントの入力形状を取得中")
+        rpc(
+            "geometry",
+            project=work.name,
+            precise=True,
+            watchReceive=True,
+            on_wait=observe,
+            timeout=2400,
+        )
+        proceed()
+        base = work / "baseline.sc"
+        try:
+            mesh_source(work, work / "geometry.sc", precise=True)
+            report = repair(work, work / "geometry.sc", base, False)
+            report["solidBodies"] = verify_solids(work, base)
+        except (KeyError, ValueError, RuntimeError, subprocess.SubprocessError):
+            proceed()
+            from assembly import import_assembly
+
+            progress("別の変換方法で履歴と形状を照合中")
+            import_assembly(work, meta, None, progress=progress, cancelled=cancelled)
+            proceed()
+            check(base.exists(), "組立の復元を確認できません。")
+            report = read(work / "mapping.json")
+            meta.update(read(work / "fusion.json"))
+        write(work / "mapping.json", report)
+        meta.update(mapped=len(report["mapping"]), groupCount=report["groups"])
+        if report["missing"]:
+            meta["warnings"].append(
+                f"ジョイント {len(report['missing'])} 件は F3D にのみ保持されています。"
+            )
+        write(work / "fusion.json", meta)
+        proceed()
+        data = inventory(work)
+        collect(work, indices(data), progress, cancelled)
+        proceed()
+        data = library_map(work, work)
+        try:
+            out = upgrade(work, data, progress, cancelled)
+            info = read(out / "fusion.json")
+            info.pop("origin", None)
+            write(out / "fusion.json", info)
+            return out
+        except (ValueError, RuntimeError, subprocess.SubprocessError) as exc:
+            proceed()
+            # Keep the verified assembly and every unmapped source operation.
+            # Never claim an unverified replacement was compiled.
+            progress(
+                "加工の変換に制限があります。元の履歴と確認済みの形状を保持します。"
+            )
+            meta.update(
+                name=name + "（部分変換）",
+                primary=False,
+                branch=True,
+                operationCopy=True,
+                featureCount=len(document(base)["features"]),
+            )
+            meta["warnings"].append(
+                "組立内での加工展開を保留しました。" + str(exc)[:180]
+            )
+            write(work / "fusion.json", meta)
+            if not (work / "model.sc").exists():
+                shutil.copyfile(base, work / "model.sc")
+            keep = True
+            return work
+    finally:
+        if not keep:
+            from link import LIB
+
+            (LIB / "operation-index" / (work.name + ".json")).unlink(missing_ok=True)
+            shutil.rmtree(work, ignore_errors=True)

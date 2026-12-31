@@ -135,6 +135,9 @@ def edits(f, src):
         "ジョイントを確認してください。",
     )
     vals = {p["name"]: float(p["value"]) for p in params}
+    from assembly_timeline import edits as inline_edits
+
+    inline = inline_edits(f, old, now, vals)
     extra = dict(controls(f))
     catalog = native_catalog(f)
     keys = {
@@ -263,6 +266,8 @@ def edits(f, src):
     )
     bodies = measures(src)
     plate = next(b for b in bodies if b["name"] == "yuka")
+    if inline.get("root"):
+        inline["bbox"] = plate["bbox"]
     check(
         plate["closed"] and plate["face_types"].get("cylinder", 0) == count,
         "SC の床板を確認してください。",
@@ -276,6 +281,7 @@ def edits(f, src):
             if catalog.get("parameters")
             else {}
         ),
+        inline=inline,
         carriers=carriers,
         slides=slides,
         fixed_poses=fixed_poses,
@@ -599,6 +605,8 @@ def copy_context(old):
     for key in ("structure", "joint", "references", "aliases", "solids", "local-cache"):
         if (old / (key + ".json")).is_file():
             shutil.copyfile(old / (key + ".json"), new / (key + ".json"))
+    if (old / "inline.json").is_file():
+        shutil.copyfile(old / "inline.json", new / "inline.json")
     if (old / "live.json").is_file():
         shutil.copyfile(old / "live.json", new / "live.json")
     if (old / "carrier.json").is_file():
@@ -1415,6 +1423,8 @@ def prepare_template(f, b, out):
         except (KeyError, OSError, ValueError, TypeError):
             continue
     else:
+        return False
+    if (job.get("inline") or {}) != (earlier.get("inline") or {}):
         return False
     changes = job.get("local", {}).copy()
     previous = earlier.get("local", {})

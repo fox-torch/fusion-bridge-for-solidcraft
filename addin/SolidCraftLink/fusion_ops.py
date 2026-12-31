@@ -216,6 +216,8 @@ def dispatch(app, base, p):
         return discover(app, folder, p)
     if action == "rebuild_tree":
         return rebuild_tree(app, folder, p)
+    if action == "standalone_source":
+        return standalone_source(app, folder, p)
     if action == "operation_frames":
         return operation_frames(app, folder, p)
     if action in ("operation_scan", "operation_copy"):
@@ -2054,6 +2056,290 @@ def native_read(d):
     return result
 
 
+def inline_circles(d, plan, build, apply=False):
+    rows = (plan or {}).get("circles", [])
+    if not rows:
+        return
+    require(
+        not d.parentDocument.isSaved and not d.parentDocument.documentReferences.count,
+        "独立したコピーが必要です。",
+    )
+    root = d.rootComponent
+    occ = {o.fullPathName: o.component for o in root.allOccurrences}
+    changes = {}
+    for row in rows:
+        sk = require(
+            F.Sketch.cast(d.timeline.item(row["index"]).entity),
+            "スケッチの位置が異なります。",
+        )
+        sk = sk.nativeObject or sk
+        owners = [occ[k] for k in row["owners"]] or [root]
+        require(
+            all(x == sk.parentComponent for x in owners)
+            and sk.sketchCurves.count == sk.sketchCurves.sketchCircles.count == 1,
+            "円の所属または輪郭が異なります。",
+        )
+        circle = sk.sketchCurves.sketchCircles.item(0)
+        require(
+            abs(circle.radius * 20 - row["base" if apply else "target"]) < 1e-5,
+            "円の直径が一致しません。",
+        )
+        if not apply:
+            continue
+        dims = [
+            v
+            for v in sk.sketchDimensions
+            if (F.SketchRadialDimension.cast(v) or F.SketchDiameterDimension.cast(v))
+            and v.entity == circle
+            and v.isDriving
+        ]
+        require(len(dims) <= 1, "円の拘束が曖昧です。")
+        if dims:
+            param = dims[0].parameter
+            factor = 2 if F.SketchRadialDimension.cast(dims[0]) else 1
+            require(
+                not param.dependencyParameters.count
+                and param.unit == "mm"
+                and abs(param.value * 10 * factor - row["base"]) < 1e-5,
+                "式付きの円寸法は変更できません。",
+            )
+            changes[row["index"]] = [param.name, factor]
+            param.value = row["target"] / 10 / factor
+        else:
+            changes[row["index"]] = None
+            circle.radius = row["target"] / 20
+        require(
+            abs(circle.radius * 20 - row["target"]) < 1e-5,
+            "円の寸法が拘束されています。",
+        )
+    if apply:
+        require(d.computeAll(), "円の再計算に失敗しました。")
+        dump(build / "inline-circles.json", changes)
+
+
+def inline_extrusions(d, plan, build, apply=False):
+    rows = (plan or {}).get("extrusions", [])
+    if not rows:
+        return
+    require(
+        not d.parentDocument.isSaved and not d.parentDocument.documentReferences.count,
+        "独立したコピーが必要です。",
+    )
+    r = d.rootComponent
+    occ = {o.fullPathName: o.component for o in r.allOccurrences}
+    changes = {}
+    for row in rows:
+        ft = require(
+            F.ExtrudeFeature.cast(d.timeline.item(row["index"]).entity),
+            "押し出しの履歴が異なります。",
+        )
+        ft = ft.nativeObject or ft
+        owners = [occ[k] for k in row["owners"]] or [r]
+        require(
+            all(c == ft.parentComponent for c in owners)
+            and ft.operation == 3
+            and not ft.extentTwo,
+            "押し出しの部品か範囲が異なります。",
+        )
+        param = ft.extentOne.distance
+        require(
+            param.unit == "mm"
+            and not param.dependencyParameters.count
+            and abs(param.value * 10 - row["base" if apply else "target"]) < 1e-5,
+            "押し出し寸法または式が異なります。",
+        )
+        changes[row["index"]] = param.name
+        if apply:
+            param.value = row["target"] / 10
+    if apply:
+        require(d.computeAll(), "押し出しの再計算失敗")
+        dump(build / "inline-lengths.json", changes)
+
+
+def world_move(pose, local):
+    def multiply(a, b):
+        return [
+            sum(a[4 * i + k] * b[4 * k + j] for k in range(4))
+            for i in range(4)
+            for j in range(4)
+        ]
+
+    inverse = pose.copy()
+    require(inverse.invert(), "部品の座標系を変換できません。")
+    return multiply(multiply(pose.asArray(), local), inverse.asArray())
+
+
+def inline_moves(d, plan, mapping=None, apply=False):
+    if not plan:
+        return
+    if apply:
+        require(
+            not d.parentDocument.isSaved
+            and not d.parentDocument.documentReferences.count,
+            "独立した未保存のコピーが必要です。",
+        )
+    r = d.rootComponent
+
+    def matches(feature, expected):
+        definition = F.MoveFeatureFreeMoveDefinition.cast(feature.definition)
+        require(
+            definition
+            and len(expected) == 16
+            and all(
+                abs(a - b) < 1e-6
+                for a, b in zip(definition.transform.asArray(), expected)
+            ),
+            "移動の行列が一致しません。"
+            + str((definition.transform.asArray() if definition else None, expected)),
+        )
+
+    if not apply and plan.get("root"):
+        for index, row in enumerate(plan["root"][2:]):
+            matches(r.features.moveFeatures.item(index), plan["rootMatrices"][index])
+        box = r.bRepBodies.item(0).preciseBoundingBox
+        for key, pt in [("min", box.minPoint), ("max", box.maxPoint)]:
+            require(
+                all(
+                    abs(a * 10 - b) < 0.01
+                    for a, b in zip(pt.asArray(), plan["bbox"][key])
+                ),
+                "ルートの外形が異なります。",
+            )
+    if not plan.get("moves"):
+        return
+    occ = {o.fullPathName: o.component for o in r.allOccurrences}
+    targets = {}
+    for row in plan["moves"]:
+        owners = (
+            [occ[mapping[k] if mapping is not None else k] for k in row["owners"]]
+            if row["owners"]
+            else [r]
+        )
+        for comp in owners:
+            if mapping is None:
+                ft = require(
+                    F.MoveFeature.cast(d.timeline.item(row["index"]).entity),
+                    "移動の履歴を確認できません。",
+                )
+                ft = ft.nativeObject or ft
+                require(ft.parentComponent == comp, "移動の部品が異なります。")
+            else:
+                ft = require(
+                    comp.features.moveFeatures.item(row["order"]),
+                    "部品の移動履歴がありません。",
+                )
+            key = ft.timelineObject.index
+            require(
+                key not in targets or targets[key][1]["target"] == row["target"],
+                "同一部品の移動が競合しています。",
+            )
+            targets[key] = ft, row
+            matches(ft, row["base" if apply else "target"])
+    if apply:
+        for key, (ft, row) in sorted(targets.items()):
+            # Fusion returns the stored definition-local transform, but a free
+            # move redefinition can take assembly coordinates at the marker.
+            # Resolve the frame there, before later joint solves or snapshots.
+            require(ft.timelineObject.rollTo(True), "移動の直前に戻せません。")
+            try:
+                candidates = [row["target"]]
+                if mapping is None and row["owners"]:
+                    for occ in r.allOccurrences:
+                        if occ.fullPathName in row["owners"]:
+                            candidates.append(world_move(occ.transform2, row["target"]))
+            finally:
+                d.timeline.moveToEnd()
+            for values in candidates:
+                ft = F.MoveFeature.cast(d.timeline.item(key).entity)
+                ft = ft.nativeObject or ft
+                mat = C.Matrix3D.create()
+                for j, v in enumerate(values):
+                    mat.setCell(j // 4, j % 4, v)
+                require(ft.timelineObject.rollTo(True), "移動の直前に戻せません。")
+                try:
+                    require(ft.redefineAsFreeMove(mat), "移動を再定義できません。")
+                finally:
+                    d.timeline.moveToEnd()
+                current = F.MoveFeature.cast(d.timeline.item(key).entity)
+                if all(
+                    abs(a - b) < 1e-6
+                    for a, b in zip(
+                        current.definition.transform.asArray(), row["target"]
+                    )
+                ):
+                    break
+            matches(current, row["target"])
+        require(d.computeAll(), "移動の再計算失敗")
+
+
+def align_rigid_frames(d, changes, build):
+    """Translate fixed SC as-built frames into face-relative Fusion offsets.
+
+    Only an axial residual on a plain rigid joint attached to an edited body
+    is representable. Never adjust a user-specified joint, formula or source.
+    """
+    root = d.rootComponent
+    touched = {
+        k for move in changes.get("inline", {}).get("moves", []) for k in move["owners"]
+    }
+    if (
+        not touched
+        or changes.get("motion")
+        or changes.get("offsets")
+        or changes.get("names")
+    ):
+        return
+    require(
+        not d.parentDocument.isSaved and not d.parentDocument.documentReferences.count,
+        "独立コピーが必要です。",
+    )
+    poses = changes["poses"]
+
+    def error(key):
+        now = matrix(next(o for o in root.allOccurrences if o.fullPathName == key))
+        target = poses[key]
+        require(
+            all(abs(now[i] - target[i]) < 1e-5 for i in range(12) if i % 4 != 3),
+            "剛性拘束が回転しました。",
+        )
+        return [now[i] - target[i] for i in (3, 7, 11)]
+
+    def gap(a, b):
+        return [v - w for v, w in zip(error(a), error(b))]
+
+    plans = []
+    for j in root.joints:
+        a = endpoint(j, "occurrenceOne")
+        b = endpoint(j, "occurrenceTwo")
+        if not (a in touched or b in touched) or not (a in poses and b in poses):
+            continue
+        diff = gap(a, b)
+        length = math.sqrt(sum(x * x for x in diff))
+        if length < 1e-5:
+            continue
+        axis = j.geometryOneTransform.asArray()[2:11:4]
+        require(
+            motion_info(j)[0] == "rigid"
+            and not j.isSuppressed
+            and not j.offset.dependencyParameters.count
+            and abs(abs(sum(u * v for u, v in zip(axis, diff))) - length) < 1e-6,
+            "ジョイントの取付位置を維持できません。",
+        )
+        plans.append((j, a, b, j.offset.value, length))
+    adjustments = []
+    for j, a, b, base, length in plans:
+        for sign in (1, -1):
+            j.offset.value = base + sign * length / 10
+            require(d.computeAll(), "取付位置を解けません。")
+            if max(abs(v) for v in gap(a, b)) < 1e-5:
+                adjustments.append(dict(name=j.name, delta=length * sign))
+                break
+        else:
+            raise ValueError("取付面に追従するジョイントを一致させられません。")
+    if adjustments:
+        dump(build / "attachment-offsets.json", adjustments)
+
+
 def change_native(app, folder, p):
     build = folder / pick_id(p["build"])
     changes = json.loads((build / "changes.json").read_text(encoding="utf8"))
@@ -2063,6 +2349,9 @@ def change_native(app, folder, p):
         expand(d)
         r = d.rootComponent
         dump(build / "before.json", native_read(d))
+        inline_circles(d, changes.get("inline"), build, True)
+        inline_extrusions(d, changes.get("inline"), build, True)
+        inline_moves(d, changes.get("inline"), apply=True)
         for item in changes["cuts"]:
             t = d.timeline.item(item["index"])
             e = F.ExtrudeFeature.cast(t.entity)
@@ -2135,7 +2424,16 @@ def change_native(app, folder, p):
             j.name = v["new"]
         if changes["motion"] or changes["cuts"]:
             require(d.computeAll(), "ジョイント再計算失敗")
-        if changes.get("offsets"):
+        if changes.get("offsets") or (
+            changes.get("inline")
+            and any(
+                any(
+                    abs(v - w) > 1e-5
+                    for v, w in zip(matrix(o), changes["poses"][o.fullPathName])
+                )
+                for o in r.allOccurrences
+            )
+        ):
             occs = list(r.allOccurrences)
             targets = []
             for o in occs:
@@ -2149,6 +2447,7 @@ def change_native(app, folder, p):
             )
             if d.snapshots.hasPendingSnapshot:
                 d.snapshots.add()
+        align_rigid_frames(d, changes, build)
         dump(build / "applied.json", native_read(d))
         for attr in r.attributes.itemsByGroup("SolidCraftLink"):
             attr.deleteMe()
@@ -2160,6 +2459,10 @@ def change_native(app, folder, p):
     doc = load_archive(app, build / "design.f3d")
     try:
         d = design(doc)
+        expand(d)
+        inline_circles(d, changes.get("inline"), build)
+        inline_extrusions(d, changes.get("inline"), build)
+        inline_moves(d, changes.get("inline"))
         dump(build / "returned.json", native_read(d))
         if p.get("embed"):
             require(extract(d.rootComponent, build), "SC 未検出")
@@ -2834,18 +3137,25 @@ def build_wheels(app, folder, p):
         ]
         values = job["values"]
         count = job.get("holes", values["PatternCount"])
-        s = sketch_at(r, hi[2] * 10)
-        s.name = "yuka"
-        s.sketchCurves.sketchLines.addTwoPointRectangle(
-            point([lo[0] * 10, lo[1] * 10, 0]), point([hi[0] * 10, hi[1] * 10, 0])
-        )
-        ex = r.features.extrudeFeatures.addSimple(
-            s.profiles.item(0),
-            val(-values["DeckThickness"]),
-            F.FeatureOperations.NewBodyFeatureOperation,
-        )
-        ex.name = "yuka"
-        r.bRepBodies.item(0).name = "yuka"
+        plan = job.get("inline")
+        if plan and plan.get("root"):
+            sketches = {}
+            for row in plan["root"]:
+                replay(r, row, d, sketches)
+        else:
+            s = sketch_at(r, hi[2] * 10)
+            s.name = "yuka"
+            s.sketchCurves.sketchLines.addTwoPointRectangle(
+                point([lo[0] * 10, lo[1] * 10, 0]), point([hi[0] * 10, hi[1] * 10, 0])
+            )
+            ex = r.features.extrudeFeatures.addSimple(
+                s.profiles.item(0),
+                val(-values["DeckThickness"]),
+                F.FeatureOperations.NewBodyFeatureOperation,
+            )
+            ex.name = "yuka"
+            r.bRepBodies.item(0).name = "yuka"
+        inline_moves(d, plan, mapping, True)
         if count:
             cut_pattern(r, dict(values, PatternCount=count))
         if job.get("carriers"):
@@ -2948,6 +3258,7 @@ def build_wheels(app, folder, p):
             out / "native-values.json",
             native_parameters(d, mapping, job.get("local", {}), False),
         )
+        inline_moves(d, plan, mapping)
         a = full_record(d, out, "reopened")
         return a["stats"]
     finally:
@@ -3312,6 +3623,7 @@ def revise_assembly(app, folder, p):
             == packed,
             "履歴に差異があります。",
         )
+        inline_moves(d, job.get("inline"), mapping)
         dump(out / "native-values.json", native_parameters(d, mapping, changes, False))
         return full_record(d, out, "reopened")["stats"]
     finally:
@@ -3371,6 +3683,7 @@ def reopen_candidate(app, folder, p):
             "元の履歴が一致しません。",
         )
         job = json.loads((path / "edit.json").read_text(encoding="utf8"))
+        inline_moves(d, job.get("inline"), get("map.json"))
         changes = (
             get("changes.json")
             if (out / "changes.json").exists()
@@ -3437,6 +3750,48 @@ def pinned_component(app, doc, source, children):
         "作業用コピーを作成できません。",
     )
     return occ
+
+
+def standalone_source(app, folder, p):
+    """Internalize only occurrences owned by a new unsaved design, outermost first."""
+    source = require(app.data.findFileById(p["version"]), "指定版を取得できません。")
+    require(source.versionId == p["version"], "指定版と異なります。")
+    dest = folder / "input.f3d"
+    require(not dest.exists(), "複製先にファイルがあります。")
+    children = []
+    doc = app.documents.add(C.DocumentTypes.FusionDesignDocumentType)
+    try:
+        wrapper = pinned_component(app, doc, source, children)
+        d = design(doc)
+        root = wrapper.component
+        limit = root.allOccurrences.count
+        for _ in range(limit + 1):
+            require(
+                not doc.isSaved
+                and wrapper.isValid
+                and not wrapper.isReferencedComponent,
+                "独立コピーを確認できません。",
+            )
+            pending = [o for o in root.allOccurrences if o.isReferencedComponent]
+            if not pending:
+                break
+            occ = min(pending, key=lambda o: o.fullPathName.count("+"))
+            target = occ.nativeObject or occ
+            require(
+                target.sourceComponent.parentDesign == d and target.breakLink(),
+                "参照の複製を独立化できません。",
+            )
+        require(
+            not doc.isSaved and not doc.documentReferences.count, "参照が残っています。"
+        )
+        require(d.computeAll(), "複製を再計算できません。")
+        opts = d.exportManager.createFusionArchiveExportOptions(str(dest), root)
+        d.exportManager.execute(opts)
+        require(dest.is_file() and dest.stat().st_size > 0, "独立版を書き出せません。")
+        return True
+    finally:
+        doc.close(False)
+        close_dependencies(app, children)
 
 
 def frame_poses(root):
@@ -3558,7 +3913,19 @@ def frame_step(app, d, c, folder, i, record, slot):
     export_definition(app, d, c, folder / name)
     record.setdefault("steps", []).append(
         dict(
-            file=name, component=c.id, slot=slot, bodies=[b.name for b in c.bRepBodies]
+            file=name,
+            component=c.id,
+            slot=slot,
+            bodies=[b.name for b in c.bRepBodies],
+            volumes=[
+                b.getPhysicalProperties(
+                    F.CalculationAccuracy.HighCalculationAccuracy
+                ).volume
+                * 1000
+                if b.isSolid
+                else None
+                for b in c.bRepBodies
+            ],
         )
     )
 
@@ -3571,6 +3938,14 @@ def frame_input(app, d, folder, i, entity, record):
     else:
         profile = entity.profile
         record["inputType"] = profile.objectType
+        if profile.objectType.endswith("::Profile"):
+            sketch = profile.parentSketch
+            record.update(
+                sketchIndex=sketch.timelineObject.index,
+                profileCount=sketch.profiles.count,
+            )
+        record["taper"] = safe_attr(safe_attr(entity, "taperAngle"), "value")
+        record["twoSides"] = safe_attr(entity, "extentTwo") is not None
         if profile.objectType.endswith("::BRepFace"):
             # STEP is exported in the definition frame. A proxy pick is in
             # assembly coordinates, including every ancestor's placement.
@@ -3677,6 +4052,8 @@ def operation_frames(app, folder, p):
                     frame_geometry(app, d, root, folder, i, entity, record, prefix)
                 except Exception as exc:
                     record["geometryError"] = str(exc)[:160]
+                if record.get("sketchIndex") is not None:
+                    record["sketchIndex"] -= offset
                 if compare:
                     after = frame_poses(root)
                     record["changes"] = frame_delta(poses, after)
