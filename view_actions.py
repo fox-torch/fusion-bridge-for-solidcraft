@@ -37,15 +37,15 @@ def transfer(job, requests, locations, local, allow):
 
             progress("確認中")
             try:
-                if operation in ("assembly_file", "linked_document"):
-                    from linked_export import local_copy, linked_copy
+                if operation in ("assembly_file", "fusion_open"):
+                    from linked_export import local_copy, open_design
 
                     check(
                         sync.projects().get(sync.validated(row.path)) == row.f,
                         "作業中の SC を確認してください。",
                     )
-                    if operation == "linked_document":
-                        result = linked_copy(
+                    if operation == "fusion_open":
+                        result = open_design(
                             row.f,
                             row.path,
                             session,
@@ -175,20 +175,6 @@ def transfer(job, requests, locations, local, allow):
                     continue
                 scope = scope_for(row, locations)
                 folder = sync.ROOT / row.folder
-                if operation == "assembly_import":
-                    from operation_links import fresh_cloud
-
-                    f = fresh_cloud(row, scope, session, progress, job.cancelled)
-                    if not f or job.cancelled():
-                        break
-                    dest = library.place(f, list(Path(row.folder).parts))
-                    db = read(sync.BINDING)
-                    new = sync.entry(dest, f)
-                    new.update(detached=True, localOnly=True)
-                    db["files"][sync.validated(dest)] = new
-                    sync.store(db)
-                    completed.append((row, dest))
-                    continue
                 if operation == "source":
                     import source_bundle as sources
 
@@ -373,7 +359,11 @@ def transfer(job, requests, locations, local, allow):
                         "別の設計の版です。",
                     )
                     version = opts["version"]
-                    prior = cloud.restored(version, list(Path(row.folder).parts))
+                    prior = (
+                        None
+                        if opts.get("force")
+                        else cloud.restored(version, list(Path(row.folder).parts))
+                    )
                     if not prior:
                         if job.cancelled():
                             break
@@ -439,7 +429,7 @@ def transfer(job, requests, locations, local, allow):
                 errors.append(((pending, operation, None), str(exc)[:500]))
             except Exception as exc:
                 if job.cancelled() and (
-                    operation in ("assembly_file", "assembly_import", "linked_document")
+                    operation in ("assembly_file", "fusion_open")
                     or operation == "refresh"
                     and opts
                 ):

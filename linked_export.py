@@ -42,17 +42,37 @@ def plan(f, build):
         ),
         "独立 F3D の出力はルートの加工と剛性ジョイントの配置変更に対応しています。",
     )
-    # Unconsumed sketches are preserved in the embedded SC only. changes_for
-    # rejects modifications to them before we can omit them from the replay.
-    separate = {
-        x["id"] for x in read(f / "inline.json")["bindings"] if x.get("geometryOnly")
+    recipe = read(f / "inline.json")
+    standalone = {
+        x["index"]: x["id"]
+        for x in recipe["bindings"]
+        if x.get("geometryOnly") and not x["component"]
     }
-    separate.update(read(f / "inline.json").get("auxiliary", []))
+    separate = set(standalone.values())
+    separate.update(recipe.get("auxiliary", []))
+    guides = []
+    by_id = {row["id"]: row for row in doc["features"]}
+    for change in inline.get("sketches", []):
+        fid = standalone.get(change["index"])
+        check(
+            fid is not None,
+            "加工に使うスケッチの変更は「Fusion で開く」で確認してください。",
+        )
+        row = by_id[fid]
+        check(
+            row["plane"]["type"] == "custom"
+            and all(c["type"] in ("line", "circle") for c in row["sketch"]["curves"]),
+            "独立 F3D では線分と円の平面スケッチを反映できます。",
+        )
+        guides.append(row)
     root = [
         x for x in doc["features"] if not x.get("component") and x["id"] not in separate
     ]
     if any(x["type"] in ("import", "mesh_import") for x in root):
-        check(not any(inline.values()), "ルートの取込形状を変更できません。")
+        check(
+            not any(rows for k, rows in inline.items() if k != "sketches"),
+            "ルートの取込形状を変更できません。",
+        )
         root = []
     poses = changes["poses"]
     nodes = read(f / "mesh-index.json")["nodes"]
@@ -76,7 +96,7 @@ def plan(f, build):
     write(build / "changes.json", changes)
     write(
         build / "assembly.json",
-        dict(nodes=tree, joints=joints, groups=groups, root=root),
+        dict(nodes=tree, joints=joints, groups=groups, root=root, guides=guides),
     )
 
 
@@ -279,25 +299,25 @@ def linked_copy(f, path, session, progress, cancelled, *, leave_open=False):
     saved = build / "source.sc"
     shutil.copyfile(path, saved)
     changes, _ = changes_for(f, saved, allow_unchanged=True)
-    inline = changes.get("inline", {})
     check(
-        not changes["motion"]
-        and not changes["cuts"]
-        and not changes["names"]
-        and not inline.get("moves")
-        and not inline.get("circles"),
-        "参照付き複製には押し出し、作業平面のオフセット、一定半径のフィレット、剛性ジョイントのオフセットを反映できます。",
+        not changes["motion"] and not changes["cuts"] and not changes["names"],
+        "この接続や切り取りの変更は、参照元の履歴を保ったまま反映できません。",
     )
     write(build / "changes.json", changes)
     if cancelled():
         return
     progress("元の版と参照先を確認中")
+    last = None
 
     def observe():
+        nonlocal last
         if cancelled():
             (build / "receive.stop").touch(exist_ok=True)
         if (build / "receive.json").is_file():
-            progress(read(build / "receive.json"))
+            stage = read(build / "receive.json")
+            if stage != last:
+                progress(stage)
+                last = stage
 
     from operation_links import release_opened
 
@@ -317,3 +337,60 @@ def linked_copy(f, path, session, progress, cancelled, *, leave_open=False):
         finally:
             release_opened(f)
         return result
+
+
+def open_design(f, path, session, progress, cancelled, *, leave_open=False):
+    """Resolve the source from the recorded receipt, never a user's mode choice."""
+    from auto_export import export
+
+    info = read(f / "fusion.json")
+    if (
+        info.get("linkedTimeline")
+        or info.get("linked")
+        or (f / "pinned-links.json").is_file()
+        or (f / "references.json").is_file()
+        and read(f / "references.json")
+    ):
+        check(
+            info.get("linkedTimeline") and (f / "pinned-links.json").is_file(),
+            "この旧形式のコピーには参照版がありません。「Fusion から再取得」で新しいコピーを作成してください。",
+        )
+        return linked_copy(f, path, session, progress, cancelled, leave_open=leave_open)
+    if cancelled():
+        return
+    build = f / uuid.uuid4().hex
+    build.mkdir()
+    src = build / "source.sc"
+    shutil.copyfile(path, src)
+    original = digest(src)
+    check(original == digest(path), "保存中です。もう一度お試しください。")
+    progress("履歴と保存済みの編集を確認中")
+    base = next((f / n for n in ("base.f3d", "input.f3d") if (f / n).is_file()), None)
+    baseline = f / "baseline.sc"
+    if base and baseline.is_file() and digest(baseline) == original:
+        archive = build / "design.f3d"
+        shutil.copyfile(base, archive)
+        check(digest(base) == digest(archive), "元の設計を確認できません。")
+    else:
+        archive, _, proof = export(f, build, session.connect, progress, preview=True)
+        check(
+            proof.get("verified")
+            and archive == build / "design.f3d"
+            and proof.get("designSHA256") == digest(archive),
+            "再読込の結果を確認できません。",
+        )
+    if cancelled():
+        return
+    progress("未保存の設計を Fusion に読み込み中")
+    session.connect(False)
+    if cancelled():
+        return
+    check(digest(path) == original, "準備中に SC が変更されました。")
+    return rpc(
+        "open_design",
+        project=f.name,
+        build=build.name,
+        sha256=digest(archive),
+        leaveOpen=leave_open,
+        timeout=1200,
+    )

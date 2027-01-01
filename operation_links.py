@@ -530,7 +530,7 @@ def scan_linked(
     *,
     inspect_stage=None,
     owned=None,
-    independent=False,
+    rebuild=False,
     fresh=None,
 ):
     """Inspect a pinned assembly without exporting, resolving to latest or saving it."""
@@ -575,28 +575,11 @@ def scan_linked(
     def release():
         release_opened(stage)
 
-    def detach():
-        progress("指定版の外部参照を未保存のアセンブリ内で独立化中")
-        try:
-            completed = rpc(
-                "standalone_source",
-                project=stage.name,
-                version=version,
-                timeout=2400,
-                watchReceive=True,
-                on_wait=observe,
-            )
-        finally:
-            release()
-        return stage if completed and not cancelled() else None
-
     try:
-        if inspect_stage is not None and independent:
-            if (stage / "nested.json").exists():
-                return linked_assembly(
-                    stage, version, info["name"], progress, cancelled, observe
-                )
-            return detach()
+        if inspect_stage is not None and rebuild:
+            return linked_assembly(
+                stage, version, info["name"], progress, cancelled, observe
+            )
         if inspect_stage is not None:
             from operation_frames import collect
             from assembly_timeline import indices
@@ -621,21 +604,18 @@ def scan_linked(
         if cancelled() or response.get("cancelled"):
             return
         actual = read(stage / "original.json")
-        if response.get("nested"):
-            write(stage / "nested.json", True)
         if fresh:
             check(
                 response["version"] == version and response["parent"] == fresh[1],
                 "指定した版またはフォルダと一致しません。",
             )
             check(actual["occ"], "アセンブリを選択してください。")
-            if response.get("nested"):
-                # Breaking each nested occurrence creates a separate undo state in
-                # Fusion. Capture the version in situ and roll only the unsaved insert.
+            if response["linked"]:
+                # Every link belongs to the pinned design, regardless of depth.
                 return linked_assembly(
                     stage, version, fresh[2], progress, cancelled, observe
                 )
-            return detach() if response["linked"] else stage
+            return stage
         baseline = audit_at(f)
         check(
             response["version"] == version
@@ -761,7 +741,7 @@ def review_copy(f, row, scope, job, session, progress, allow):
                             dim["expr"] = expressions[fields[dim["name"]]]
             data["canInspect"] = bool(stage and not inspected and indices(data))
             data["fresh"] = bool(stage and audit_at(stage).get("occ"))
-            data["detach"] = data["fresh"] and not available
+            data["linkedSource"] = data["fresh"] and not available
             data["canUpgrade"] = data["fresh"] or eligible(f, data)
             data["canSolidify"] = (
                 not data["fresh"]
@@ -796,7 +776,7 @@ def review_copy(f, row, scope, job, session, progress, allow):
         if edits == "fresh" and not job.cancelled():
             check(stage and data["fresh"], "元のアセンブリを開き直してください。")
             if not available:
-                converted = scan_linked(
+                return scan_linked(
                     f,
                     row.version,
                     scope["hub"],
@@ -805,10 +785,8 @@ def review_copy(f, row, scope, job, session, progress, allow):
                     job.cancelled,
                     inspect_stage=stage,
                     owned=owned,
-                    independent=True,
+                    rebuild=True,
                 )
-                if converted != stage:
-                    return converted
             session.connect(False)
             return fresh_assembly(
                 stage / "input.f3d",
@@ -907,25 +885,48 @@ def edit_sc(f, fields, edits, path, progress, cancelled):
         return new
 
 
-def linked_assembly(work, version, name, progress, cancelled, observe):
+def verify_reference_versions(work):
+    """A wrapper must resolve the direct children recorded by the pinned parent."""
+    pins = read(work / "pinned-links.json")
+    refs = pins["references"]
+    check(refs and refs == pins["source"], "複製の外部参照が指定版と異なります。")
+    if (work / "references.json").is_file():
+        check(
+            sorted(x["version"] for x in read(work / "references.json")) == refs,
+            "取込中に参照先の版が変化しました。",
+        )
+
+
+def linked_assembly(
+    work, version, name, progress, cancelled, observe, *, captured=False
+):
     from assembly import mesh_source, repair
     from assembly_timeline import machining_indices
     from operation_frames import collect
 
-    progress("参照先の配置と加工対象の精密形状を取得中")
-    try:
-        rpc(
-            "geometry",
-            project=work.name,
-            version=version,
-            precise=True,
-            allDefinitions=True,
-            watchReceive=True,
-            on_wait=observe,
-            timeout=2400,
+    if captured:
+        meta = read(work / "source.json")
+        check(
+            meta["version"] == version
+            and meta["linked"]
+            and (work / "mesh-index.json").is_file(),
+            "指定版の精密形状を確認できません。",
         )
-    finally:
-        release_opened(work)
+    else:
+        progress("参照先の配置と加工対象の精密形状を取得中")
+        try:
+            rpc(
+                "geometry",
+                project=work.name,
+                version=version,
+                precise=True,
+                allDefinitions=True,
+                watchReceive=True,
+                on_wait=observe,
+                timeout=2400,
+            )
+        finally:
+            release_opened(work)
     if cancelled():
         return
     meta = dict(
@@ -938,7 +939,7 @@ def linked_assembly(work, version, name, progress, cancelled, observe):
         sourceVersion=version,
         sourceHub=rpc("hubs", timeout=60)["active"],
         warnings=[
-            "外部参照を含む独立 SC です。元のリンクの更新は追従しません。完全な履歴付き F3D としての送信はできません。"
+            "参照先は受取時の版を使います。Fusion で開くときは対応する変更を未保存の複製に反映します。"
         ],
     )
     write(work / "source.json", meta)
@@ -956,6 +957,7 @@ def linked_assembly(work, version, name, progress, cancelled, observe):
     collect(work, indices, progress, cancelled, version)
     if cancelled():
         return
+    verify_reference_versions(work)
     frames = optional(work, "frames", {})
     index = read(work / "mesh-index.json")
     owners = {owner for r in frames.values() for owner in r.get("owners", [])}
@@ -1059,7 +1061,7 @@ def fresh_assembly(source, name, progress, cancelled, *, expected=None):
             "geometry",
             project=work.name,
             precise=True,
-            hybrid=True,
+            allDefinitions=True,
             watchReceive=True,
             on_wait=observe,
             timeout=2400,
@@ -1085,8 +1087,25 @@ def fresh_assembly(source, name, progress, cancelled, *, expected=None):
                 )
                 meta["warnings"].append(f"{count} ボディは表示用メッシュです。")
                 meta["geometryMode"] = "mixed"
-            else:
+            elif all(
+                b["solid"]
+                for definition in index["precise"].values()
+                for b in definition["bodies"]
+            ):
                 report["solidBodies"] = verify_solids(work, base)
+            else:
+                # An intentional surface is a BRep operand too. Do not downgrade
+                # an assembly just because one of its bodies encloses no volume.
+                from assembly_timeline import check_definitions
+                from solid import measures
+
+                measured = measures(base, on_wait=observe)
+                check(
+                    len(measured) == original["stats"]["bodies"],
+                    "開いた面を含む設計のボディ数が一致しません。",
+                )
+                check_definitions(index, document(base), measured, meta)
+                meta["geometryMode"] = "solid"
         except (KeyError, ValueError, RuntimeError, subprocess.SubprocessError):
             proceed()
             from assembly import import_assembly
@@ -1165,6 +1184,16 @@ def compile_fresh(work, data, progress, cancelled):
     }
     sketch_only = {x["index"] for x in recipe["bindings"] if x.get("geometryOnly")}
     removed = {x["index"] for x in recipe["bindings"] if x.get("historical")}
+    protected = {
+        row["index"]
+        for row in recipe["bindings"]
+        if row.get("fixedCurves") or row.get("fixedPoints")
+    }
+    if protected:
+        info["inAssembly"]["protectedSketches"] = len(protected)
+        info["warnings"].append(
+            f"スケッチ {len(protected)} 件に投影または固定箇所があります。SolidCraft で位置を固定し、元の拘束は Fusion に残します。"
+        )
     if removed:
         info["inAssembly"]["historical"] = len(removed)
         info["warnings"].append(
@@ -1173,7 +1202,7 @@ def compile_fresh(work, data, progress, cancelled):
     if sketch_only:
         info["inAssembly"]["sketchOnly"] = len(sketch_only)
         info["warnings"].append(
-            f"編集できる操作のうち {len(sketch_only)} 件はスケッチの曲線だけを編集できます。ボディの加工や拘束との連動は復元していません。"
+            f"編集できる操作のうち {len(sketch_only)} 件はスケッチの曲線だけを編集できます。ボディの加工とは連動せず、拘束の復元は一部に限られます。"
         )
     if wanted - bound:
         info["warnings"].append(

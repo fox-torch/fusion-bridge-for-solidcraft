@@ -85,6 +85,21 @@ def exercise():
             limits=[[-2.456789, 5.123456]],
         )
     )
+    # An unconsumed sketch must also survive as editable geometry.
+    origin = rng.randint(5, 20)
+    spec["features"].append(
+        dict(
+            type="sketch",
+            component=1,
+            id=n + 2,
+            name="Guide",
+            plane=dict(name="XY"),
+            sketch=dict(
+                points=[dict(pos=[origin, 7]), dict(pos=[origin + 12, 15])],
+                curves=[dict(type="line", id="l1", a=0, b=1)],
+            ),
+        )
+    )
     write(build / "model.json", spec)
     rpc("rebuild", project=author.name, build=build.name, embed=False)
     source = build / "design.f3d"
@@ -99,7 +114,20 @@ def exercise():
     assert len(operations) == n == len(model["occurrences"])
     (fillet,) = [v for v in model["features"] if v["type"] == "fillet"]
     (joint,) = model["assembly"]["joints"]
+    history = read(dest / "original.json")["history"]
+    # A slider can create a second one-line sketch. Use the original
+    # operation's binding to ensure we never edit its joint axis.
+    (guide_id,) = [
+        row["id"]
+        for row in read(dest / "inline.json")["bindings"]
+        if row["kind"] == "sketch" and history[row["index"]][0] == "Guide"
+    ]
+    guide = next(x for x in model["features"] if x["id"] == guide_id)
     commands = [
+        (
+            "sketch.move_point",
+            dict(sketch=guide["id"], point="l1.end", to=[origin + 13, 16]),
+        ),
         ("timeline.edit", dict(feature=fillet["id"], set=dict(radius="1.25 mm"))),
         ("joint.drive", dict(joint=joint["id"], value=1.5)),
     ]
@@ -135,6 +163,7 @@ def exercise():
     assert len(read(target / "changes.json")["inline"]["circles"]) == len(circles)
     changes = read(target / "changes.json")
     assert len(changes["inline"]["fillets"]) == len(changes["motion"]) == 1
+    assert len(changes["inline"]["sketches"]) == 1
     result = finish(target, "patch", True)
     assert result["verified"] and result["occurrences"] == n and result["bodies"] == n
     (drive,) = read(target / "returned.json")["joints"][0]["values"]
@@ -142,6 +171,19 @@ def exercise():
     assert all(
         math.isclose(x, y, abs_tol=1e-9)
         for x, y in zip(drive["limits"], spec["joints"][0]["limits"][0])
+    )
+    from linked_export import open_design
+    from live_sync import Session
+    from contextlib import ExitStack
+
+    with ExitStack() as stack:
+        opened = open_design(
+            dest, target / "source.sc", Session(stack), print, lambda: False
+        )
+    assert (
+        opened["unsaved"]
+        and not opened["refs"]
+        and opened["history"] == result["timeline"]
     )
     assert digest(source) == checksum
     print("Verified", n, "edited extrusions", result["timeline"], "timeline entries")

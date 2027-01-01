@@ -214,6 +214,8 @@ def dispatch(app, base, p):
         return sample_pair(app, folder)
     if action == "discover":
         return discover(app, folder, p)
+    if action == "open_design":
+        return open_design(app, folder, p)
     if action == "linked_document":
         return linked_document(app, folder, p)
     if action == "rebuild_linked":
@@ -1360,7 +1362,7 @@ def endpoint(j, attr):
     key = safe_attr(safe_attr(j, attr), "fullPathName")
     if not key:
         key = safe_attr(safe_attr(safe_attr(j, "nativeObject"), attr), "fullPathName")
-        if key and joint_path(j):
+        if key and joint_path(j) and not key.startswith(joint_path(j) + "+"):
             key = joint_path(j) + "+" + key
     return key or ""
 
@@ -1400,6 +1402,44 @@ def named(key, occ, aliases):
         return key
     require(occ, "配置の参照がありません " + key)
     return require(aliases[key].get(occ.component.id), "配置の ID が異なります " + key)
+
+
+def recover_rigid_ends(root, motion, aliases):
+    """Resolve one missing side only when two occurrence proxies agree on the joint."""
+    unresolved = [
+        row
+        for row in motion
+        if row["group"] == "joints"
+        and row["type"] == "rigid"
+        and row["path"]
+        and bool(row["a"]) != bool(row["b"])
+    ]
+    if not unresolved:
+        return
+    from collections import Counter, defaultdict
+
+    identities = Counter(
+        (x["path"], x["name"]) for x in motion if x["group"] == "joints"
+    )
+    by_joint = defaultdict(set)
+    owners = {row["path"] for row in unresolved}
+    for occ in root.allOccurrences:
+        if not any(occ.fullPathName.startswith(p + "+") for p in owners):
+            continue
+        for joint in safe_attr(occ, "joints") or []:
+            owner = joint_path(joint)
+            if owner in owners:
+                by_joint[owner, joint.name].add(named(occ.fullPathName, occ, aliases))
+    for row in unresolved:
+        ends = by_joint[row["path"], row["name"]]
+        known = row["a"] or row["b"]
+        if (
+            identities[row["path"], row["name"]] == 1
+            and row["path"] not in aliases
+            and len(ends) == 2
+            and known in ends
+        ):
+            row["a" if not row["a"] else "b"] = next(iter(ends - {known}))
 
 
 def audit(d, aliases=None, *, checkpoint=lambda msg: None):
@@ -1449,6 +1489,7 @@ def audit(d, aliases=None, *, checkpoint=lambda msg: None):
                     health=safe_attr(j, "healthState"),
                 )
             )
+    recover_rigid_ends(r, motion, aliases)
     history = []
     total = history_count(d)
     for i in range(total):
@@ -2158,26 +2199,173 @@ def native_read(d):
     return result
 
 
-def inline_circles(d, plan, build, apply=False):
+def driving_line(curve):
+    """Only a dimension attached to both endpoints can drive this length."""
+    if not F.SketchLine.cast(curve):
+        return None
+    a, b = curve.startSketchPoint, curve.endSketchPoint
+    dimensions = []
+    for candidate in safe_attr(a, "sketchDimensions") or []:
+        dim = F.SketchLinearDimension.cast(candidate)
+        if not dim or not dim.isDriving:
+            continue
+        if not (
+            (dim.entityOne == a and dim.entityTwo == b)
+            or (dim.entityOne == b and dim.entityTwo == a)
+        ):
+            continue
+        dimensions.append(dim)
+    return dimensions[0] if len(dimensions) == 1 else None
+
+
+def line_value(row, orientation):
+    dx, dy = [v - u for u, v in zip(row["a"], row["b"])]
+    return (math.hypot(dx, dy), abs(dx), abs(dy))[orientation]
+
+
+def drive_length(curve, old, new):
+    dim = driving_line(curve)
+    if not dim:
+        return
+    current, target = [line_value(row, dim.orientation) for row in (old, new)]
+    if math.isclose(current, target, rel_tol=0, abs_tol=1e-6):
+        return
+    p = dim.parameter
+    require(
+        p.unit == "mm"
+        and not p.dependencyParameters.count
+        and abs(p.value * 10 - current) < 1e-5
+        and re.fullmatch(
+            r"\s*[+]?\d+(?:\.\d*)?(?:[Ee][+-]?\d+)?\s*(?:mm)?\s*", p.expression
+        ),
+        "長さ寸法の式、単位または参照先を確認してください。",
+    )
+    p.expression = f"{target:.12f} mm"
+    require(abs(p.value * 10 - target) < 1e-5, "長さ寸法が反映されません。")
+    return p.name, current, target
+
+
+def inline_sketches(d, plan, *, offset=0, apply=False, build=None):
+    """Check all original and final curves. Never detach external or projected geometry."""
+    driven = {}
+    rows = (plan or {}).get("sketches", [])
+    if not rows:
+        return
+    require(not d.parentDocument.isSaved, "未保存の組立が必要です。")
+    fields = {"a": "startSketchPoint", "b": "endSketchPoint", "c": "centerSketchPoint"}
+    kinds = {"line": "SketchLine", "arc": "SketchArc", "circle": "SketchCircle"}
+
+    def verify(curves, expected):
+        require(len(curves) == len(expected), "スケッチの曲線数が変わりました。")
+        for ordinal, (curve, row) in enumerate(zip(curves, expected), 1):
+            require(
+                curve.objectType.split("::")[-1] == kinds[row["kind"]]
+                and curve.isConstruction == row["construction"],
+                "スケッチの曲線の種類が異なります。",
+            )
+            for key, attr in fields.items():
+                if key not in row:
+                    continue
+                pt = getattr(curve, attr).geometry.asArray()
+                require(
+                    all(abs(10 * v - u) < 1e-5 for v, u in zip(pt, [*row[key], 0])),
+                    f"曲線 {ordinal} の位置が一致しません。スケッチの拘束と駆動寸法を確認してください。",
+                )
+            if "radius" in row:
+                require(
+                    abs(curve.radius * 10 - row["radius"]) < 1e-5,
+                    "円の半径が一致しません。",
+                )
+
+    for row in rows:
+        sk = require(
+            F.Sketch.cast(d.timeline.item(row["index"] + offset).entity),
+            "スケッチの履歴が異なります。",
+        )
+        sk = sk.nativeObject or sk
+        require(
+            sk.parentComponent.parentDesign == d, "外部参照のスケッチを変更できません。"
+        )
+        curves = list(sk.sketchCurves)
+        verify(curves, row["base" if apply else "target"])
+        if not apply:
+            continue
+        for curve, old, new in zip(curves, row["base"], row["target"]):
+            if old == new:
+                continue
+            require(
+                not curve.isReference and not curve.isFixed,
+                "投影または固定された曲線は変更できません。",
+            )
+            if old["kind"] == "line":
+                edited = drive_length(curve, old, new)
+                if edited:
+                    name, base, target = edited
+                    require(name not in driven, "長さ寸法の対応が重複しています。")
+                    driven[name] = [base, target]
+            for key, attr in fields.items():
+                if old.get(key) == new.get(key):
+                    continue
+                pt = getattr(curve, attr)
+                pos = pt.geometry
+                dx, dy = new[key][0] / 10 - pos.x, new[key][1] / 10 - pos.y
+                if max(abs(dx), abs(dy)) < 1e-7:
+                    continue
+                require(
+                    not pt.isFixed
+                    and not pt.isReference
+                    and pt.move(C.Vector3D.create(dx, dy, 0)),
+                    "拘束されたスケッチ点を移動できません。",
+                )
+            if old.get("radius") != new.get("radius"):
+                require(
+                    not any(
+                        (
+                            F.SketchRadialDimension.cast(v)
+                            or F.SketchDiameterDimension.cast(v)
+                        )
+                        and v.entity == curve
+                        and v.isDriving
+                        for v in sk.sketchDimensions
+                    ),
+                    "駆動寸法付きの円は直径寸法から変更してください。",
+                )
+                curve.radius = new["radius"] / 10
+        verify(list(sk.sketchCurves), row["target"])
+    if apply:
+        require(d.computeAll(), "スケッチを再計算できません。")
+        if build and driven:
+            dump(build / "inline-sketch-lengths.json", driven)
+
+
+def inline_circles(d, plan, build, apply=False, *, pinned=None):
     rows = (plan or {}).get("circles", [])
     if not rows:
         return
     require(
-        not d.parentDocument.isSaved and not d.parentDocument.documentReferences.count,
+        not d.parentDocument.isSaved
+        and (
+            not d.parentDocument.documentReferences.count
+            or pinned is not None
+            and pinned.parentDesign == d
+        ),
         "独立したコピーが必要です。",
     )
-    root = d.rootComponent
+    root = pinned or d.rootComponent
     occ = {o.fullPathName: o.component for o in root.allOccurrences}
     changes = {}
     for row in rows:
         sk = require(
-            F.Sketch.cast(d.timeline.item(row["index"]).entity),
+            F.Sketch.cast(
+                d.timeline.item(row["index"] + int(pinned is not None)).entity
+            ),
             "スケッチの位置が異なります。",
         )
         sk = sk.nativeObject or sk
         owners = [occ[k] for k in row["owners"]] or [root]
         require(
-            all(x == sk.parentComponent for x in owners)
+            sk.parentComponent.parentDesign == d
+            and all(x == sk.parentComponent for x in owners)
             and sk.sketchCurves.count == sk.sketchCurves.sketchCircles.count == 1,
             "円の所属または輪郭が異なります。",
         )
@@ -2308,16 +2496,21 @@ def world_move(pose, local):
     return multiply(multiply(pose.asArray(), local), inverse.asArray())
 
 
-def inline_moves(d, plan, mapping=None, apply=False):
+def inline_moves(d, plan, mapping=None, apply=False, *, pinned=None):
     if not plan:
         return
     if apply:
         require(
             not d.parentDocument.isSaved
-            and not d.parentDocument.documentReferences.count,
+            and (
+                not d.parentDocument.documentReferences.count
+                or pinned is not None
+                and pinned.parentDesign == d
+                and mapping is None
+            ),
             "独立した未保存のコピーが必要です。",
         )
-    r = d.rootComponent
+    r = pinned or d.rootComponent
 
     def matches(feature, expected):
         definition = F.MoveFeatureFreeMoveDefinition.cast(feature.definition)
@@ -2357,11 +2550,16 @@ def inline_moves(d, plan, mapping=None, apply=False):
         for comp in owners:
             if mapping is None:
                 ft = require(
-                    F.MoveFeature.cast(d.timeline.item(row["index"]).entity),
+                    F.MoveFeature.cast(
+                        d.timeline.item(row["index"] + int(pinned is not None)).entity
+                    ),
                     "移動の履歴を確認できません。",
                 )
                 ft = ft.nativeObject or ft
-                require(ft.parentComponent == comp, "移動の部品が異なります。")
+                require(
+                    ft.parentComponent == comp and ft.parentComponent.parentDesign == d,
+                    "移動の部品が異なります。",
+                )
             else:
                 ft = require(
                     comp.features.moveFeatures.item(row["order"]),
@@ -2391,6 +2589,10 @@ def inline_moves(d, plan, mapping=None, apply=False):
             for values in candidates:
                 ft = F.MoveFeature.cast(d.timeline.item(key).entity)
                 ft = ft.nativeObject or ft
+                require(
+                    ft.parentComponent.parentDesign == d,
+                    "参照先の部品を変更できません。",
+                )
                 mat = C.Matrix3D.create()
                 for j, v in enumerate(values):
                     mat.setCell(j // 4, j % 4, v)
@@ -2489,6 +2691,7 @@ def change_native(app, folder, p):
         r = d.rootComponent
         dump(build / "before.json", native_read(d))
         inline_circles(d, changes.get("inline"), build, True)
+        inline_sketches(d, changes.get("inline"), apply=True, build=build)
         inline_extrusions(d, changes.get("inline"), build, True)
         inline_fillets(d, changes.get("inline"), build, True)
         inline_moves(d, changes.get("inline"), apply=True)
@@ -2603,6 +2806,7 @@ def change_native(app, folder, p):
         d = design(doc)
         expand(d)
         inline_circles(d, changes.get("inline"), build)
+        inline_sketches(d, changes.get("inline"), apply=False)
         inline_extrusions(d, changes.get("inline"), build)
         inline_fillets(d, changes.get("inline"), build, False)
         inline_moves(d, changes.get("inline"))
@@ -4027,11 +4231,50 @@ def frame_geometry(app, d, root, folder, i, entity, record, prefix):
         curves = []
         for c in entity.sketchCurves:
             kind = c.objectType.split("::")[-1]
-            item = dict(type=kind, construction=c.isConstruction)
+            item = dict(
+                type=kind,
+                construction=c.isConstruction,
+                projected=bool(safe_attr(c, "isReference")),
+                fixed=bool(safe_attr(c, "isFixed")),
+            )
+            if kind == "SketchLine" and not item["projected"] and not item["fixed"]:
+                for constraint in safe_attr(c, "geometricConstraints") or []:
+                    name = constraint.objectType.split("::")[-1]
+                    if name in ("VerticalConstraint", "HorizontalConstraint"):
+                        item["direction"] = name.removesuffix("Constraint").lower()
+                    elif name == "PerpendicularConstraint":
+                        other = (
+                            constraint.curve
+                            if constraint.line == c
+                            else constraint.line
+                        )
+                        if F.SketchLine.cast(other) and (
+                            other.isReference or other.isFixed
+                        ):
+                            unit = other.startSketchPoint.geometry.vectorTo(
+                                other.endSketchPoint.geometry
+                            )
+                            if not unit.normalize():
+                                continue
+                            if abs(unit.x) < 1e-9:
+                                item["direction"] = "horizontal"
+                            elif abs(unit.y) < 1e-9:
+                                item["direction"] = "vertical"
+                dim = driving_line(c)
+                if (
+                    dim
+                    and dim.parameter.unit == "mm"
+                    and not dim.parameter.dependencyParameters.count
+                ):
+                    item["lineDimension"] = dict(
+                        orientation=dim.orientation, value=dim.parameter.value * 10
+                    )
             for prop in ("startSketchPoint", "endSketchPoint", "centerSketchPoint"):
                 pt = safe_attr(c, prop)
                 if pt:
                     item[prop] = [10 * v for v in pt.geometry.asArray()]
+                    if safe_attr(pt, "isFixed") or safe_attr(pt, "isReference"):
+                        item.setdefault("lockedPoints", []).append(prop)
             if safe_attr(c, "radius") is not None:
                 item["radius"] = 10 * c.radius
             if kind == "SketchArc":
@@ -4207,7 +4450,8 @@ def operation_frames(app, folder, p):
     ]
     indices = sorted(set(p["indices"]))
     require(
-        indices and all(type(i) is int and 0 <= i < len(original) for i in indices),
+        (indices or p.get("version"))
+        and all(type(i) is int and 0 <= i < len(original) for i in indices),
         "履歴番号が不正です。",
     )
     children = []
@@ -4668,6 +4912,32 @@ def edit_part(app, folder, p):
             doc.close(False)
 
 
+def open_design(app, folder, p):
+    import hashlib
+
+    src = folder / pick_id(p["build"]) / "design.f3d"
+    require(
+        src.is_file() and hashlib.sha256(src.read_bytes()).hexdigest() == p["sha256"],
+        "照合後にファイルが変わりました。",
+    )
+    doc = load_archive(app, src)
+    keep = False
+    try:
+        d = design(doc)
+        require(
+            not doc.documentReferences.count,
+            "外部参照のある設計を単体ファイルから開けません。",
+        )
+        result = dict(history=history_count(d), refs=0, unsaved=not doc.isSaved)
+        if p.get("leaveOpen"):
+            require(doc.activate(), "コピーを表示できません。")
+            keep = True
+        return result
+    finally:
+        if not keep and doc.isValid and not doc.isSaved:
+            doc.close(False)
+
+
 def linked_document(app, folder, p):
     """Edit the local timeline of a new, unsaved parent. Never edit a linked definition."""
     build = folder / pick_id(p["build"])
@@ -4736,10 +5006,16 @@ def linked_document(app, folder, p):
         receive_checkpoint(build, p, "履歴の順序と編集先を確認中")
         inline = changes.get("inline", {})
         require(
-            not any(inline.get(k) for k in ("circles", "moves"))
+            not any(
+                inline.get(k)
+                for k in set(inline)
+                - {"circles", "moves", "planes", "extrusions", "fillets", "sketches"}
+            )
             and not any(changes[k] for k in ("motion", "names", "cuts")),
             "再現できない編集を含みます。",
         )
+        inline_circles(d, inline, build, True, pinned=root)
+        inline_sketches(d, inline, offset=1, apply=True)
         checked = {}
 
         def assign(param, old, target):
@@ -4805,6 +5081,7 @@ def linked_document(app, folder, p):
                 param = dimension(kind, item)
                 assign(param, item["base"], item["target"])
                 targets.append((kind, item, param.name))
+        inline_moves(d, inline, apply=True, pinned=root)
         for change in changes["offsets"]:
             joint = require(
                 root.joints.itemByName(change["name"]), "剛性ジョイントがありません。"
@@ -4819,6 +5096,36 @@ def linked_document(app, folder, p):
         receive_checkpoint(build, p, "複製を再計算し、全履歴・参照版を再照合中")
         require(d.computeAll(), "アセンブリの再計算に失敗しました。")
         check_tree()
+        inline_sketches(d, inline, offset=1)
+        inline_circles(d, inline, build, pinned=root)
+        inline_moves(d, inline, pinned=root)
+        if changes.get("seriesVolumes"):
+            aliases = separate_names(root)
+            owners = {
+                named(o.fullPathName, o, aliases): o.component
+                for o in root.allOccurrences
+            }
+            owners[""] = root
+            for path, volume in changes["seriesVolumes"].items():
+                owner = owners.get(path)
+                require(
+                    owner and owner.parentDesign == d and owner.bRepBodies.count == 1,
+                    "変更した部品を一意に確認できません。",
+                )
+                body = owner.bRepBodies.item(0)
+                require(
+                    body.isSolid
+                    and math.isclose(
+                        body.getPhysicalProperties(
+                            F.CalculationAccuracy.VeryHighCalculationAccuracy
+                        ).volume
+                        * 1000,
+                        volume,
+                        rel_tol=1e-4,
+                        abs_tol=0.001,
+                    ),
+                    "スケッチまたは加工後の体積が一致しません。",
+                )
         for kind, item, key in targets:
             param = (
                 root.joints.itemByName(item["name"]).offset
@@ -4878,6 +5185,103 @@ def precise_slide_limits(d, joint, bounds):
             < 1e-6,
             "スライダの制限寸法を再現できません。",
         )
+
+
+def check_guide(sk, row):
+    """Compare a rebuilt planar sketch in component coordinates, also after F3D import."""
+    plane = row["plane"]["plane"]
+    raw = row["sketch"]
+    curves = list(sk.sketchCurves)
+    require(len(curves) == len(raw["curves"]), "スケッチの曲線数が変わりました。")
+    for obj, spec in zip(curves, raw["curves"]):
+        kind = spec["type"]
+        require(
+            obj.objectType.split("::")[-1]
+            == {"line": "SketchLine", "circle": "SketchCircle"}[kind]
+            and obj.isConstruction == spec.get("construction", False)
+            and (not spec.get("fixed") or obj.isFixed),
+            "スケッチの種類または固定状態が一致しません。",
+        )
+        if kind == "circle":
+            require(abs(obj.radius * 10 - spec["r"]) < 1e-5, "円の寸法が変わりました。")
+        for key, attr in (
+            ("a", "startSketchPoint"),
+            ("b", "endSketchPoint"),
+            ("c", "centerSketchPoint"),
+        ):
+            if key not in spec:
+                continue
+            item = raw["points"][spec[key]]
+            a, b = item["pos"]
+            want = point(
+                [
+                    float(v) + a * x + b * y
+                    for v, x, y in zip(plane["origin"], plane["x_dir"], plane["y_dir"])
+                ]
+            )
+            pt = getattr(obj, attr)
+            require(
+                sk.sketchToModelSpace(pt.geometry).distanceTo(want) < 1e-6,
+                "スケッチの位置が一致しません。",
+            )
+            if item.get("fixed") and item["id"] != "origin":
+                require(pt.isFixed or obj.isFixed, "固定点を照合できません。")
+
+    for constraint in raw["constraints"]:
+        if constraint["type"] == "length":
+            dim = driving_line(curves[constraint["l"]])
+            require(
+                dim and abs(dim.parameter.value * 10 - constraint["value"]) < 1e-5,
+                "スケッチの長さ寸法が一致しません。",
+            )
+
+
+def replay_guide(root, row, d):
+    sketches = {}
+    raw = row["sketch"]
+    sketch = profile_sketch(
+        root, dict(row, sketch=dict(raw, constraints=[])), d, sketches
+    )
+    lines = [sketches[("curve", row["id"], c["id"])] for c in raw["curves"]]
+    for constraint in raw["constraints"]:
+        kind = constraint["type"]
+        require(
+            kind in ("length", "vertical", "horizontal"),
+            "単体出力で未対応のスケッチ拘束です。",
+        )
+        line = lines[constraint["l"]]
+        a, b = line.startSketchPoint, line.endSketchPoint
+        if kind == "length":
+            label = b.geometry.copy()
+            label.x += 0.5
+            label.y += 0.5
+            dim = sketch.sketchDimensions.addDistanceDimension(
+                a, b, F.DimensionOrientations.AlignedDimensionOrientation, label
+            )
+            dim.parameter.expression = str(constraint["value"]) + " mm"
+        elif abs(a.geometry.x - b.geometry.x) < 1e-7:
+            sketch.geometricConstraints.addVertical(line)
+        elif abs(a.geometry.y - b.geometry.y) < 1e-7:
+            sketch.geometricConstraints.addHorizontal(line)
+        else:
+            raise ValueError("単体出力では傾いた軸の拘束を反映できません。")
+    for c in raw["curves"]:
+        obj = sketches[("curve", row["id"], c["id"])]
+        if c.get("fixed"):
+            obj.isFixed = True
+        else:
+            for key, attr in (
+                ("a", "startSketchPoint"),
+                ("b", "endSketchPoint"),
+                ("c", "centerSketchPoint"),
+            ):
+                if key in c and raw["points"][c[key]].get("fixed"):
+                    getattr(obj, attr).isFixed = True
+    check_guide(sketch, row)
+    require(
+        sketch.attributes.add("SolidCraftLink", "guideId", str(row["id"])),
+        "スケッチの対応を記録できません。",
+    )
 
 
 def rebuild_linked(app, folder, p):
@@ -4997,6 +5401,8 @@ def rebuild_linked(app, folder, p):
         sketches = {}
         for row in spec["root"]:
             replay(root, row, d, sketches)
+        for row in spec["guides"]:
+            replay_guide(root, row, d)
         for i, j in enumerate(spec["joints"]):
             if not i % 10:
                 receive_checkpoint(
@@ -5051,6 +5457,20 @@ def rebuild_linked(app, folder, p):
         require(
             not probe.documentReferences.count, "独立 F3D に外部参照が残っています。"
         )
+        # Joint creation and snapshots can change timeline ordinals. Bind
+        # only the tagged root sketches from this newly built archive.
+        guides = {}
+        for sk in d.rootComponent.sketches:
+            tag = sk.attributes.itemByName("SolidCraftLink", "guideId")
+            if tag:
+                require(tag.value not in guides, "スケッチの対応が重複しています。")
+                guides[tag.value] = sk
+        require(
+            set(guides) == {str(row["id"]) for row in spec["guides"]},
+            "スケッチの対応が異なります。",
+        )
+        for row in spec["guides"]:
+            check_guide(guides[str(row["id"])], row)
         dump(build / "returned.json", audit(d))
         dump(build / "returned-dimensions.json", dimensions(d))
         require(extract(d.rootComponent, build), "SC を再取得できません。")

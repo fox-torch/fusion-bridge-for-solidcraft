@@ -242,7 +242,14 @@ def finish_owned(owner, grace=30):
     ):
         return
     if rpc("quit_owned", owner=owner, check_only=True, timeout=4) is True:
-        subprocess.run(["systemctl", "--user", "stop", "--no-block", unit], check=False)
+        # Keep the library lock until Proton releases this session. Another
+        # immediate receive can otherwise attach to the exiting Wine server.
+        try:
+            subprocess.run(
+                ["systemctl", "--user", "stop", unit], check=False, timeout=25
+            )
+        except subprocess.TimeoutExpired:
+            pass
 
 
 def notify(text):

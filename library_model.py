@@ -159,7 +159,12 @@ def catalogue():
         else:
             state = "送信済み" if link.get("sha") else "取得済み"
         mode = info.get("geometryMode")
-        if mode == "mesh" or any(
+        coverage = info.get("inAssembly")
+        if coverage and coverage.get("total"):
+            fidelity = f"加工等 {coverage['confirmed']}/{coverage['total']}"
+            if info.get("geometryCheck", {}).get("issues") or mode == "mixed":
+                fidelity += "・形状要確認"
+        elif mode == "mesh" or any(
             "軽量メッシュ" in str(w) for w in info.get("warnings", [])
         ):
             fidelity = "軽量表示"
@@ -190,6 +195,7 @@ def catalogue():
                 linked_timeline=bool(info.get("linkedTimeline")),
                 can_recompute=bool(
                     not info.get("linked")
+                    and not info.get("inAssembly")
                     and not link.get("head")
                     and not link.get("pending")
                     and not info.get("localBaseOnly")
@@ -202,7 +208,9 @@ def catalogue():
                         or (info.get("sourceSHA256") and (f / "input.f3d").is_file())
                     )
                 ),
-                linked=int(info.get("linked") or 0) if not link.get("head") else 0,
+                linked=(len(refs) or int(info.get("linked") or 0))
+                if not link.get("head")
+                else 0,
             )
         )
     paths = {d.path for d in result}

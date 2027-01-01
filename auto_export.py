@@ -63,6 +63,7 @@ def duplicate(
             "mapping.json",
             "aliases.json",
             "references.json",
+            "pinned-links.json",
             "mesh-index.json",
             "model.link.json",
             "dutchman.json",
@@ -142,7 +143,7 @@ def kind(f):
     return "SolidCraft"
 
 
-def export(f, b, connect, progress, force_shape=False):
+def export(f, b, connect, progress, force_shape=False, *, preview=False):
     src = b / "source.sc"
     info = read(f / "fusion.json")
     if info.get("four") and not force_shape:
@@ -224,6 +225,10 @@ def export(f, b, connect, progress, force_shape=False):
             errors.append(str(exc))
             mode = None
     if not mode:
+        check(
+            not preview,
+            "元の履歴と編集を両方確認できないため、Fusion で開く処理を止めました。",
+        )
         if (b / "design.f3d").exists():
             (b / "design.f3d").rename(b / "rejected.f3d")
         progress("形状とジョイントを検査中")
@@ -240,6 +245,8 @@ def export(f, b, connect, progress, force_shape=False):
     )
     write(b / "verified.json", report)
     write(f / "latest.json", report)
+    if preview:
+        return b / "design.f3d", label, report
     path = working(f)
     from library import archive_path
 

@@ -507,6 +507,8 @@ def fetch_cloud(version, trail, *, progress=lambda _: None, cancelled=lambda: Fa
             version=version,
             part=True,
             precise=True,
+            allDefinitions=True,
+            timeout=3600,
             watchReceive=True,
             on_wait=observe,
         )
@@ -582,22 +584,63 @@ def fetch_cloud(version, trail, *, progress=lambda _: None, cancelled=lambda: Fa
         )
         return candidate
 
-    # Try the entire timeline before selecting any legacy partial editor or shape route.
     candidate = None
-    if not part and src.get("native") and not src["linked"] and a["history"]:
-        progress("全加工を SolidCraft で再計算中")
-        from offline_parts import replay_assembly
+    if a["occ"] and src["linked"]:
+        from operation_links import linked_assembly
 
-        try:
-            candidate = replay_assembly(f, src)
-        except (
-            ValueError,
-            RuntimeError,
-            KeyError,
-            OSError,
-            subprocess.SubprocessError,
-        ) as exc:
-            (f / "history-fallback.txt").write_text(str(exc)[:600])
+        # read_snapshot already exported each definition from the selected
+        # revision. Keep the same ids, including duplicate placement aliases.
+        candidate = linked_assembly(
+            f, version, src["name"], progress, cancelled, observe, captured=True
+        )
+        if not candidate or cancelled():
+            return
+    elif not part and src.get("native") and a["history"]:
+        from offline_parts import replay_assembly
+        from operation_links import fresh_assembly
+
+        # Prefer a complete, checked timeline over a partial set of bindings.
+        # Never fall through to another RPC after an unknown or timed-out request.
+        if a["occ"]:
+            try:
+                candidate = fresh_assembly(
+                    f / "base.f3d", src["name"], progress, cancelled, expected=a
+                )
+            except (ValueError, KeyError, subprocess.SubprocessError) as exc:
+                (f / "timeline-error.txt").write_text(str(exc)[:600])
+            if cancelled():
+                return
+        coverage = (
+            read(candidate / "fusion.json").get("inAssembly", {}) if candidate else {}
+        )
+        if (
+            not coverage
+            or coverage["confirmed"] < coverage["total"]
+            or coverage.get("sketchOnly")
+        ):
+            progress("全加工を SolidCraft で再計算中")
+            try:
+                candidate = replay_assembly(f, src)
+            except (
+                ValueError,
+                RuntimeError,
+                KeyError,
+                OSError,
+                subprocess.SubprocessError,
+            ) as exc:
+                (f / "history-fallback.txt").write_text(str(exc)[:600])
+    if candidate:
+        metadata = read(candidate / "fusion.json")
+        metadata.update(
+            name=src["name"],
+            revision=src["revision"],
+            parent=src["parent"],
+            version=version,
+            branch=False,
+            primary=True,
+            linked=src["linked"],
+        )
+        write(candidate / "fusion.json", metadata)
     if cancelled():
         return
     try:
@@ -666,12 +709,20 @@ def fetch_cloud(version, trail, *, progress=lambda _: None, cancelled=lambda: Fa
     if cancelled():
         return
     if f != source_folder and (source_folder / "original.json").exists():
-        for name in ("original.json", "dimensions.json", "targets.json"):
+        for name in (
+            "original.json",
+            "dimensions.json",
+            "targets.json",
+            "references.json",
+            "aliases.json",
+        ):
             if (source_folder / name).exists() and not (f / name).exists():
                 shutil.copyfile(source_folder / name, f / name)
     progress("プレビューを取得中")
     try:
-        im = preview(version, True)
+        from cloud_library import fusion_running
+
+        im = preview(version, fusion_running())
         if im.exists():
             shutil.copyfile(im, f / "preview.png")
     except Exception:
@@ -680,6 +731,10 @@ def fetch_cloud(version, trail, *, progress=lambda _: None, cancelled=lambda: Fa
         return
     progress("設計をライブラリに保存中")
     place(f, trail)
+    if f != source_folder and src["linked"] and (f / "pinned-links.json").exists():
+        # This unpublished, per-receive directory can occupy gigabytes.
+        # All imported STEP data lives inside the verified SC container.
+        shutil.rmtree(source_folder, ignore_errors=True)
     return f
 
 

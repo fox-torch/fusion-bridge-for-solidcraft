@@ -690,7 +690,7 @@ def receive(folder, scope, item, local, session, progress, *, cancelled=lambda: 
         progress("この PC の保存済みデータを確認中")
         f = cloud.restored(version, trail)
     xml = local.get((version, scope["id"]))
-    if not f and xml:
+    if not f and xml and not (session.allow_start or fusion_running()):
         if cancelled():
             return
         try:

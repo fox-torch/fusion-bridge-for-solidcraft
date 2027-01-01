@@ -371,7 +371,12 @@ def restore_sketches(src, groups, recipe, work, baseline, progress, observe):
             plane = row["plane"]["plane"]
             check(
                 all(near(plane[k], v) for k, v in batch[0][1]["plane"].items())
-                and len(row["sketch"]["curves"]) == len(batch) - 2,
+                and len(row["sketch"]["curves"])
+                == sum(
+                    cmd
+                    in ("sketch.line", "sketch.circle.center", "sketch.arc.three_point")
+                    for cmd, _ in batch
+                ),
                 "スケッチの平面・曲線数が異なります。",
             )
             confirmed.append(

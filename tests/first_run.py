@@ -79,6 +79,12 @@ with (
     assert w.rows[0].revision == 2 and len(w.store) == 1
     assert len(model.catalogue()[0]) == 1
     assert w.source.get_visible()
+    assert not w.fusion_open.get_visible() and not hasattr(w, "fresh_history")
+    assert w.open_button.get_label() == "受け取る"
+    assert w.fusion_open.get_label() == "Fusion で開く…"
+    with patch.object(w, "run_requests") as launch:
+        w.open_button.clicked()
+        assert launch.call_args.args[0][0][1] == "receive"
     with patch.object(ribbon.G.FileChooserNative, "new") as chooser:
         chooser.return_value.run.return_value = ribbon.G.ResponseType.CANCEL
         w.source.clicked()

@@ -100,10 +100,10 @@ class AssemblySeries(TestCase):
             if action == "snapshot":
                 self.assertTrue(params["operationsOnly"])
                 write(folder / "original.json", dict(occ={"instance": [1, []]}))
-                return dict(version="pin", parent="parent", linked=2)
-            self.assertEqual(action, "standalone_source")
-            (folder / "input.f3d").write_bytes(b"new")
-            return True
+                self.assertTrue(params["exportSingle"])
+                (folder / "input.f3d").write_bytes(b"new")
+                return dict(version="pin", parent="parent", linked=0)
+            self.fail(action)
 
         def compile_new(path, name, progress, cancelled, *, expected):
             self.assertEqual(path.read_bytes(), b"new")
@@ -125,7 +125,7 @@ class AssemblySeries(TestCase):
                 lambda: False,
             )
         self.assertEqual(result, "done")
-        self.assertEqual(calls, ["hubs", "snapshot", "standalone_source"])
+        self.assertEqual(calls, ["hubs", "snapshot"])
         self.assertFalse(folder.exists())
 
     def test_split_regions_require_a_point_for_each_profile(self):

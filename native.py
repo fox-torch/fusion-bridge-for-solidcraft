@@ -55,9 +55,12 @@ def changes_for(f, path, *, allow_unchanged=False):
 
     inline = inline_edits(f, old, now)
     if any(
-        inline.get(k) for k in ("moves", "extrusions", "circles", "fillets", "planes")
+        inline.get(k)
+        for k in ("moves", "extrusions", "circles", "fillets", "planes", "sketches")
     ):
         edits["inline"] = inline
+        if inline.get("sketches"):
+            lines.append(f"スケッチ {len(inline['sketches'])} 件")
         if inline.get("planes"):
             lines.append(f"作業平面 {len(inline['planes'])} 件")
         if inline.get("fillets"):
@@ -175,6 +178,26 @@ def changes_for(f, path, *, allow_unchanged=False):
         for x in inline.get(key, [])
         if x.get("body")
     ]
+    if inline.get("sketches"):
+        # A profile edit can change the swept area without changing the height.
+        # Compare the actual final solid for every affected definition.
+        indices = {change["index"] for change in inline["sketches"]}
+        recipe = read(f / "inline.json")
+        profiles = {
+            row["id"]
+            for row in recipe["bindings"]
+            if row["kind"] == "sketch" and row["index"] in indices
+        }
+        for row in recipe.get("extrusions", []):
+            feature = modified[row["id"]]
+            if feature.get("sketch") not in profiles:
+                continue
+            names = feature.get("body_names") or feature.get("targets") or []
+            check(
+                row.get("body") or len(names) == 1,
+                "編集した輪郭の加工先を特定できません。",
+            )
+            series.append(dict(row, body=row.get("body") or names[0]))
     if series:
         actual = measures(path)
         for row in series:
@@ -248,6 +271,14 @@ def confirm_edit(b, embed):
         )
         changes["offsets"].extend(adjustments)
     expected = dict(before["lengths"])
+    lines = b / "inline-sketch-lengths.json"
+    if lines.is_file():
+        check(
+            changes.get("inline", {}).get("sketches"), "長さ寸法の編集先がありません。"
+        )
+        for key, (base, target) in read(lines).items():
+            check(near(expected[key], base), "元の線分の長さが異なります。")
+            expected[key] = target
     diameters = changes.get("inline", {}).get("circles", [])
     if diameters:
         dims = read(b / "inline-circles.json")

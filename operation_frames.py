@@ -26,7 +26,7 @@ def candidates(data):
 
 
 def collect(stage, indices, progress, cancelled, version=None):
-    if not indices:
+    if not indices and not version:
         return
     last = None
 
@@ -248,7 +248,15 @@ def sketch_commands(r, name):
         y_dir=m[:3, 1].tolist(),
     )
     yield "sketch.create", dict(plane=plane, name=name)
+    ids = Counter()
+    fixed = []
     for c in r["geometry"]:
+        prefix = {"SketchLine": "l", "SketchCircle": "c", "SketchArc": "a"}.get(
+            c["type"]
+        )
+        ids[prefix] += 1
+        if c.get("fixed") or c.get("projected"):
+            fixed.append(f"{prefix}{ids[prefix]}")
         kwargs = dict(construction=c["construction"])
 
         def xy(k):
@@ -282,6 +290,8 @@ def sketch_commands(r, name):
             )
         else:
             raise ValueError("未対応の曲線です。")
+    if fixed:
+        yield "sketch.constraint.fix", dict(entities=fixed, fixed=True)
     yield "sketch.finish", {}
 
 

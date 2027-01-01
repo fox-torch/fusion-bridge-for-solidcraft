@@ -299,3 +299,230 @@ def linked_parameters(recipe, frames):
                     owners=[],
                 )
             )
+
+
+def planar_geometry(sketch):
+    """Encode SC endpoints by curve position, including shared point references."""
+    result = []
+    fields = {"line": "ab", "circle": "c", "arc": "abc"}
+    for c in sketch["curves"]:
+        kind = c["type"]
+        check(kind in fields, "平面の線分、円、円弧のみ対応しています。")
+        row = dict(kind=kind, construction=bool(c.get("construction")))
+        for field in fields[kind]:
+            point = sketch["points"][c[field]]["pos"]
+            check(
+                len(point) == 2
+                and all(math.isfinite(v) and abs(v) < 1e7 for v in point),
+                "スケッチ点の座標を確認してください。",
+            )
+            row[field] = point
+        if kind == "circle":
+            check(0 < c["r"] < 1e7, "円の半径を確認してください。")
+            row["radius"] = c["r"]
+        result.append(row)
+    return result
+
+
+def sketch_edits(recipe, old, new):
+    """Permit coordinate changes only. Preserve curve identity, topology and constraints."""
+    from copy import deepcopy
+    from collections import Counter
+
+    bindings = [r for r in recipe.get("bindings", []) if r["kind"] == "sketch"]
+    expected = Counter(r["index"] for r in bindings)
+    result = {}
+    for row in bindings:
+        i, fid = row["index"], row["id"]
+        x, y = old[fid], new[fid]
+        if x == y:
+            continue
+        check(
+            x["type"] == "sketch" and x.get("component", 0) == row["component"],
+            "スケッチの所属が異なります。",
+        )
+        a, b = x["sketch"], y["sketch"]
+        base, target = planar_geometry(a), planar_geometry(b)
+        check(
+            all(
+                not c.get("fixed") or base[n] == target[n]
+                for n, c in enumerate(a["curves"])
+            ),
+            "投影または固定された曲線は変更できません。",
+        )
+        check(len(base) == len(target), "曲線の追加・削除は反映できません。")
+        test = deepcopy(a)
+        used = {c[k] for c in a["curves"] for k in ("a", "b", "c") if k in c}
+        for n, (left, right) in enumerate(
+            zip(test["points"], b["points"], strict=True)
+        ):
+            if n in used and not left.get("fixed"):
+                left["pos"] = right["pos"]
+        for left, right in zip(test["curves"], b["curves"], strict=True):
+            if left["type"] == "circle":
+                left["r"] = right.get("r")
+        check(
+            test == b and base != target and dict(x, sketch=b) == y,
+            "曲線の追加・削除や拘束・基準平面の変更は反映できません。",
+        )
+        change = dict(index=i, base=base, target=target, component=row["component"])
+        if i in result:
+            other = result[i]
+            check(
+                other["target"] == target and other["base"] == base,
+                "共有スケッチの全配置で形状をそろえてください。",
+            )
+        else:
+            result[i] = change
+        expected[i] -= 1
+        x["sketch"] = b
+    check(
+        all(expected[i] == 0 for i in result),
+        "共有スケッチの全配置で形状をそろえてください。",
+    )
+    return list(result.values())
+
+
+def restore_line_constraints(model, recipe, frames):
+    """Add only dimensions attached to an identified line in an independent sketch."""
+    from native import near
+
+    features = {x["id"]: x for x in model["features"]}
+    used = {p["name"] for p in model.get("params", [])}
+    changed = False
+    for item in recipe["bindings"]:
+        if not item.get("geometryOnly"):
+            continue
+        sketch = features[item["id"]]["sketch"]
+        curves = frames.get(str(item["index"]), {}).get("geometry", [])
+        if not curves or sketch.get("constraints"):
+            continue
+
+        def append_constraint(kind, **fields):
+            counter = sketch["counters"]
+            counter["k"] = counter.get("k", 0) + 1
+            sketch["constraints"].append(
+                dict(id="k" + str(counter["k"]), type=kind, **fields)
+            )
+
+        for line, (source, c) in enumerate(zip(curves, sketch["curves"], strict=True)):
+            if c["type"] != "line":
+                continue
+            direction = source.get("direction")
+            dim = source.get("lineDimension")
+            if c.get("fixed") or not (direction or dim):
+                continue
+            a, b = [sketch["points"][c[k]]["pos"] for k in ("a", "b")]
+            check(
+                near(a, source["startSketchPoint"][:2])
+                and near(b, source["endSketchPoint"][:2]),
+                "線分の端点が異なります。",
+            )
+            axis = 1 if direction == "horizontal" else 0
+            if direction in ("vertical", "horizontal") and near(a[axis], b[axis]):
+                append_constraint(direction, l=line)
+                changed = True
+            if (
+                not dim
+                or not near(math.dist(a, b), dim["value"])
+                or not 0 < dim["value"] < 1e5
+            ):
+                continue
+            if dim["orientation"] and direction != {1: "horizontal", 2: "vertical"}.get(
+                dim["orientation"]
+            ):
+                continue
+            param = "Fusion_Length_" + str(item["id"]) + "_" + str(line + 1)
+            if param in used:
+                continue
+            used.add(param)
+            model.setdefault("params", []).append(
+                dict(name=param, model=True, expr=str(dim["value"]), unit="mm")
+            )
+            append_constraint("length", l=line, param=param, value=dim["value"])
+            item.setdefault("lengths", []).append(param)
+            changed = True
+    return changed
+
+
+def consume_lengths(recipe, before, after):
+    from assembly_timeline import number
+    from native import near
+
+    left, right = [{x["id"]: x for x in d["features"]} for d in (before, after)]
+    initial, final = [
+        {p["name"]: p for p in d.get("params", [])} for d in (before, after)
+    ]
+    for item in recipe.get("bindings", []):
+        if not item.get("lengths"):
+            continue
+        a, b = [table[item["id"]]["sketch"] for table in (left, right)]
+        lines = b["curves"]
+        for param in item["lengths"]:
+            (old,) = [c for c in a["constraints"] if c.get("param") == param]
+            (new,) = [c for c in b["constraints"] if c.get("param") == param]
+            value = new["value"]
+            line = lines[old["l"]]
+            check(
+                line["type"] == "line"
+                and old["type"] == "length"
+                and dict(old, value=value) == new
+                and 0 < value < 1e5
+                and near(
+                    math.dist(*(b["points"][line[k]]["pos"] for k in ("a", "b"))), value
+                )
+                and initial[param].get("model")
+                and near(number(final[param]["expr"], "mm")[0], value),
+                "スケッチの長さ寸法、端点または単位が一致しません。",
+            )
+            old["value"] = value
+            initial[param]["expr"] = final[param]["expr"]
+
+
+def protect_sketch_links(model, recipe, frames):
+    """Keep projected curves and explicitly fixed points stationary in SC."""
+    from native import near
+
+    features = {x["id"]: x for x in model["features"]}
+    fields = {"startSketchPoint": "a", "endSketchPoint": "b", "centerSketchPoint": "c"}
+    kinds = {"SketchLine": "line", "SketchArc": "arc", "SketchCircle": "circle"}
+    changed = False
+    for item in recipe["bindings"]:
+        if item["kind"] != "sketch":
+            continue
+        curves = frames.get(str(item["index"]), {}).get("geometry", [])
+        if not any(
+            c.get("lockedPoints") or c.get("fixed") or c.get("projected")
+            for c in curves
+        ):
+            continue
+        sketch = features[item["id"]]["sketch"]
+        protected = []
+        points = set()
+        for source, target in zip(curves, sketch["curves"], strict=True):
+            check(
+                kinds.get(source["type"]) == target["type"],
+                "曲線の対応を確認できません。",
+            )
+            if source.get("projected") or source.get("fixed"):
+                protected.append(target["id"])
+                if not target.get("fixed"):
+                    target["fixed"] = True
+                    changed = True
+            for name in source.get("lockedPoints", []):
+                if fields[name] not in target:
+                    continue
+                idx = target[fields[name]]
+                point = sketch["points"][idx]
+                check(
+                    near(source[name][:2], point["pos"]), "固定点の参照元が異なります。"
+                )
+                points.add(idx)
+                if not point.get("fixed"):
+                    point["fixed"] = True
+                    changed = True
+        if protected:
+            item["fixedCurves"] = protected
+        if points:
+            item["fixedPoints"] = sorted(points)
+    return restore_line_constraints(model, recipe, frames) or changed

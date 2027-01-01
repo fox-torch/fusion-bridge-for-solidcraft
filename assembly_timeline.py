@@ -278,6 +278,7 @@ def compile_model(f, data, work, progress):
                         len(curves) == 1
                         and curves[0]["type"] == "circle"
                         and not curves[0].get("construction")
+                        and not curves[0].get("fixed")
                     ):
                         recipe.setdefault("circles", []).append(
                             dict(
@@ -525,6 +526,14 @@ def edits(folder, before, after, parameters=None):
         curve["r"] = value / 2
         check(x == y, "中心・拘束または参照先が異なります。")
         result.setdefault("circles", []).append(dict(item, target=value))
+    if not recipe["root"]:
+        from assembly_history import sketch_edits, consume_lengths
+
+        consume_lengths(recipe, before, after)
+
+        sketches = sketch_edits(recipe, old, new)
+        if sketches:
+            result["sketches"] = sketches
     if recipe["root"]:
         ids = recipe["root"]
         rows = [copy.deepcopy(new[i]) for i in ids]
@@ -629,6 +638,8 @@ def eligible(f, data):
     ):
         return False
     frames = read(asset(data, "frames.json"))
+    if (f / "deferred.json").is_file() and (f / "pinned-links.json").is_file():
+        return True
     return any(wholly_mesh(op) for op in data["operations"]) or any(
         can_replay(row)
         or row.get("edges")
@@ -780,8 +791,11 @@ def precise_assembly(f, base, path, work, info, progress, observe):
     expand(base, old)
     promoted = expand(path, new)
     observe()
-    progress("全配置のボディと閉じた立体を照合中")
+    total = audit_at(f)["stats"]["bodies"]
+    progress(f"SolidCraft で取込形状を検査中（1 / 2、{total:,} ボディ）")
     before = measures(old, on_wait=observe)
+    observe()
+    progress(f"SolidCraft で加工後の形状を照合中（2 / 2、{total:,} ボディ）")
     after = measures(new, on_wait=observe)
     check(
         len(before) == audit_at(f)["stats"]["bodies"],
@@ -866,6 +880,13 @@ def upgrade(f, data, progress, cancelled, *, shapes=False, context=None):
 
             path = extend(path, data, recipe, work, baseline, progress, observe)
             b = document(path)
+            from assembly_history import protect_sketch_links
+
+            if protect_sketch_links(b, recipe, read(asset(data, "frames.json"))):
+                protected = work / "protected.sc"
+                pack(path, protected, b, {})
+                verify_bodies(baseline, measures(protected, on_wait=observe))
+                path = protected
         if info.get("linkedTimeline") and (f / "deferred.json").exists():
             path, recipe["shapes"] = precise_assembly(
                 f, base, path, work, info, progress, observe
@@ -878,7 +899,10 @@ def upgrade(f, data, progress, cancelled, *, shapes=False, context=None):
                 f, data, path, work, baseline, progress, observe
             )
         check(
-            recipe["bindings"] or recipe.get("shapes"),
+            recipe["bindings"]
+            or recipe.get("shapes")
+            or info.get("linkedTimeline")
+            and (f / "pinned-links.json").is_file(),
             "この構成で置き換えを確認できる加工や形状がありません。",
         )
         observe()

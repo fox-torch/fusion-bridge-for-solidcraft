@@ -368,6 +368,11 @@ def history_sheet(f):
                 label = "削除前の加工"
             if any(row["kind"] == "construction_plane" for row in rows):
                 label = "作業平面（独立）"
+            if any(r.get("fixedCurves") or r.get("fixedPoints") for r in rows):
+                label += "（投影・固定箇所あり）"
+            lengths = [p for r in rows for p in r.get("lengths", [])]
+            if lengths:
+                label += "　長さ " + "、".join(lengths)
             return label, "、".join("#" + str(row["id"]) for row in rows)
 
         page += table(

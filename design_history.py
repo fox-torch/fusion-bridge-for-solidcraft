@@ -325,9 +325,18 @@ def summary(path, f, rec, other=None):
     base = sum(r.get("type") in ("import", "mesh_import") for r in features)
     n = len(now.get("assembly", {}).get("joints", []))
     ref = references(f)
-    count = info.get("linked") or len(ref)
+    count = len(ref) or info.get("linked") or 0
+    if count is True:
+        count = "あり"
+    connection = f"ジョイント {n}"
+    if f and info.get("inAssembly") and (f / "mapping.json").is_file():
+        mapping = read(f / "mapping.json")
+        ids = {str(j["id"]) for j in now.get("assembly", {}).get("joints", [])}
+        mapped = set(mapping["mapping"])
+        total = len(mapped) + len(mapping["missing"])
+        connection = f"元のジョイント {len(mapped & ids)} / {total}　剛性グループ {mapping.get('groups', 0)}"
     lines = [
-        f"SC 加工 {len(features) - base}　取込形状 {base}　ジョイント {n}　外部参照 {count}"
+        f"SC 加工 {len(features) - base}　取込形状 {base}　{connection}　外部参照 {count}"
     ]
     timeline = info.get("timeline", {})
     if timeline.get("total"):
@@ -340,7 +349,12 @@ def summary(path, f, rec, other=None):
             lines.append(
                 f"輪郭の対応は {timeline['profiles']} 件未確認です。編集後の形状を確認してください。"
             )
-    if info.get("geometryMode") == "solid":
+    if f and info.get("inAssembly"):
+        coverage = info["inAssembly"]
+        lines.append(
+            f"親設計の加工・スケッチ・作業平面 {coverage['confirmed']} / {coverage['total']} 件に対応先があります。"
+        )
+    elif info.get("geometryMode") == "solid":
         stats = info.get("stats", {})
         lines.append(
             f"受取時に精密形状 {stats.get('bodies', 0)} ボディを照合。Fusion 履歴 {stats.get('timeline', 0)} 件は原本側に保持します。"
@@ -358,6 +372,10 @@ def summary(path, f, rec, other=None):
     ):
         lines[0] = lines[0].split("外部参照")[0] + "外部参照 0"
         lines.append(f"独立版の保存先です。元の参照 {count} 件は記録のみです。")
+    elif info.get("linkedTimeline"):
+        lines.append(
+            "「Fusion で開く」で受取時の参照版を使います。単体 F3D に外部リンクは残りません。"
+        )
     elif rec.get("detached") and count:
         lines.append("作業コピーです。別名保存で外部参照を独立化します。")
     elif (

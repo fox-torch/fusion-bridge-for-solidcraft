@@ -142,6 +142,10 @@ class Activity(Gtk.Box):
             stage = self.stage.get_text()
             if "起動" in stage:
                 self.set_hint("Fusion のログイン画面をご確認ください")
+            elif "SolidCraft で" in stage and "ボディ" in stage:
+                self.set_hint(
+                    "曲面を含む設計では数分かかります。中止すると計算を停止します。"
+                )
             elif "参照先" in stage:
                 self.set_hint("大きな設計は数分かかることがあります")
         minutes, seconds = divmod(int(time.monotonic() - self.started), 60)
