@@ -214,6 +214,8 @@ def dispatch(app, base, p):
         return sample_pair(app, folder)
     if action == "discover":
         return discover(app, folder, p)
+    if action == "linked_document":
+        return linked_document(app, folder, p)
     if action == "rebuild_linked":
         return rebuild_linked(app, folder, p)
     if action == "rebuild_tree":
@@ -646,7 +648,14 @@ def embed(root, path):
     import hashlib
 
     buf = path.read_bytes()
-    require(len(buf) < 64 * 1024**2, "埋め込みは 64 MB 未満に対応します。")
+    import zlib
+
+    meta = []
+    if len(buf) >= 64 * 1024**2:
+        require(len(buf) <= 512 * 1024**2, "SC が 512 MiB を超えています。")
+        meta = ["deflate", len(buf)]
+        buf = zlib.compress(buf, 3)
+    require(len(buf) < 64 * 1024**2, "圧縮後の埋め込みが 64 MiB 以上です。")
     a = root.attributes
     chunks = [buf[k : k + 512000] for k in range(0, len(buf), 512000)]
     for i, chunk in enumerate(chunks):
@@ -657,7 +666,7 @@ def embed(root, path):
     a.add(
         "SolidCraftLink",
         "meta",
-        json.dumps([len(chunks), hashlib.sha256(buf).hexdigest()]),
+        json.dumps([len(chunks), hashlib.sha256(buf).hexdigest(), *meta]),
     )
 
 
@@ -669,13 +678,29 @@ def extract(root, folder):
     meta = a.itemByName("SolidCraftLink", "meta")
     if not meta:
         return False
-    n, sha = json.loads(meta.value)
+    n, sha, *codec = json.loads(meta.value)
     require(0 < n <= 132, "埋め込みデータが大きすぎます。")
     buf = b"".join(
         base64.b64decode(a.itemByName("SolidCraftLink", str(i)).value, validate=True)
         for i in range(n)
     )
     require(hashlib.sha256(buf).hexdigest() == sha, "埋め込みファイルの検証失敗")
+    if codec:
+        import zlib
+
+        require(
+            len(codec) == 2
+            and codec[0] == "deflate"
+            and type(codec[1]) is int
+            and 0 < codec[1] <= 512 * 1024**2,
+            "埋め込み形式が異なります。",
+        )
+        reader = zlib.decompressobj()
+        buf = reader.decompress(buf, codec[1] + 1)
+        require(
+            reader.eof and not reader.unused_data and len(buf) == codec[1],
+            "埋め込みデータを展開できません。",
+        )
     (folder / "embedded.sc").write_bytes(buf)
     return True
 
@@ -1700,7 +1725,7 @@ def geometry_index(app, folder, p, opened=None):
         f = require(app.data.findFileById(p["version"]), "取得に失敗")
         require(f.versionId == p["version"], "別の版です。")
         doc = app.documents.open(f, False)
-        if p.get("editableOnly"):
+        if p.get("editableOnly") or p.get("allDefinitions"):
             children = opened_dependencies(app, prior, doc)
         require(
             not doc.isModified and doc.dataFile.versionId == p["version"],
@@ -3956,6 +3981,16 @@ def frame_delta(left, right):
 def frame_details(entity, root, typ):
     data = {}
     parent = safe_attr(entity, "parentComponent")
+    if typ == "ConstructionPlane":
+        parent = safe_attr(entity, "component") or parent
+        definition = safe_attr(entity, "definition")
+        distance = safe_attr(safe_attr(definition, "offset"), "value")
+        data.update(
+            plane=list(entity.transform.asArray()),
+            definition=safe_attr(definition, "objectType"),
+            offset=distance,
+        )
+
     if parent:
         data.update(
             component=parent.id,
@@ -4080,6 +4115,10 @@ def frame_input(app, d, folder, i, entity, record):
     else:
         profile = entity.profile
         record["inputType"] = profile.objectType
+        record["inputOperation"] = safe_attr(entity, "operation")
+        record["inputDistance"] = safe_attr(
+            safe_attr(safe_attr(entity, "extentOne"), "distance"), "value"
+        )
         selected = list(profile) if C.ObjectCollection.cast(profile) else [profile]
         if selected and all(F.Profile.cast(x) for x in selected):
             sketch = selected[0].parentSketch
@@ -4208,6 +4247,17 @@ def operation_frames(app, folder, p):
         for occ in root.allOccurrences:
             final_owners.setdefault(occ.component.id, []).append(occ.fullPathName)
         frames = {}
+        if p.get("version"):
+            dump(
+                folder / "pinned-links.json",
+                dict(
+                    references=version_refs(doc),
+                    offset=offset,
+                    source=sorted(x.versionId for x in file.childReferences)
+                    if file.hasChildReferences
+                    else [],
+                ),
+            )
         poses = None
         last = None
         for n, i in enumerate(indices):
@@ -4247,6 +4297,7 @@ def operation_frames(app, folder, p):
                 )
                 record.update(frame_details(entity, root, typ))
                 if record.get("component") and not record.get("root"):
+                    record["atMarker"] = record["owners"]
                     record["owners"] = final_owners.get(record["component"], [])
 
                 try:
@@ -4615,6 +4666,189 @@ def edit_part(app, folder, p):
     finally:
         if doc.isValid and not doc.isSaved and doc in list(app.documents):
             doc.close(False)
+
+
+def linked_document(app, folder, p):
+    """Edit the local timeline of a new, unsaved parent. Never edit a linked definition."""
+    build = folder / pick_id(p["build"])
+
+    def read(path):
+        return json.loads(path.read_text(encoding="utf8"))
+
+    info = read(folder / "fusion.json")
+    require(
+        info["linkedTimeline"] and p["version"] == info["sourceVersion"],
+        "設計の版が異なります。",
+    )
+    expected = read(folder / "pinned-links.json")
+    original = read(folder / "original.json")
+    changes = read(build / "changes.json")
+    source = require(app.data.findFileById(p["version"]), "指定版が見つかりません。")
+    require(source.versionId == p["version"], "別の版です。")
+    children = []
+    doc = app.documents.add(C.DocumentTypes.FusionDesignDocumentType)
+    keep = False
+    try:
+        receive_checkpoint(build, p, "指定版と参照先を未保存の組立に挿入中")
+        wrapper = pinned_component(app, doc, source, children)
+        d = design(doc)
+        expand(d)
+        root = wrapper.component
+        require(
+            not doc.isSaved
+            and root.parentDesign == d
+            and not wrapper.isReferencedComponent,
+            "書き込み先が複製ではありません。",
+        )
+        refs = version_refs(doc)
+        require(
+            refs and refs == expected["references"] == expected["source"],
+            "参照版が受取時と異なります。",
+        )
+        require(
+            d.timeline.count == len(original["history"]) + 1, "履歴数が異なります。"
+        )
+
+        def check_tree():
+            require(
+                version_refs(doc) == refs and not doc.isSaved,
+                "外部参照に相違があります。",
+            )
+            require(
+                root.allOccurrences.count == len(original["occ"]),
+                "配置数が異なります。",
+            )
+            require(
+                len(root.allJoints) + len(root.allAsBuiltJoints)
+                == len(original["joints"]),
+                "ジョイント数に相違があります。",
+            )
+            for i, (_, typ, sup, health) in enumerate(original["history"]):
+                item = d.timeline.item(i + 1)
+                require(
+                    safe_attr(safe_attr(item, "entity"), "objectType", "") == typ
+                    and safe_attr(item, "isSuppressed") == sup
+                    and not (safe_attr(item, "healthState") == 2 and health != 2),
+                    f"操作 {i + 1} に相違があります。",
+                )
+
+        check_tree()
+        receive_checkpoint(build, p, "履歴の順序と編集先を確認中")
+        inline = changes.get("inline", {})
+        require(
+            not any(inline.get(k) for k in ("circles", "moves"))
+            and not any(changes[k] for k in ("motion", "names", "cuts")),
+            "再現できない編集を含みます。",
+        )
+        checked = {}
+
+        def assign(param, old, target):
+            require(
+                param and param.unit == "mm" and not param.dependencyParameters.count,
+                "式または単位を確認してください。",
+            )
+            if param.name not in checked:
+                require(abs(param.value * 10 - old) < 1e-5, "元の寸法が異なります。")
+                param.expression = f"{target:.12f} mm"
+                checked[param.name] = target
+            require(
+                abs(checked[param.name] - target) < 1e-6,
+                "共有寸法の変更が競合しています。",
+            )
+
+        def dimension(kind, item):
+            if kind == "planes":
+                plane = F.ConstructionPlane.cast(
+                    d.timeline.item(item["index"] + 1).entity
+                )
+                plane = safe_attr(plane, "nativeObject") or plane
+                require(
+                    plane and plane.component.parentDesign == d,
+                    "参照先の作業平面は変更できません。",
+                )
+                definition = require(
+                    F.ConstructionPlaneOffsetDefinition.cast(plane.definition),
+                    "平面の種類が異なります。",
+                )
+                return definition.offset
+            ft = d.timeline.item(item["index"] + 1).entity
+            ft = safe_attr(ft, "nativeObject") or ft
+            require(
+                ft.parentComponent.parentDesign == d,
+                "外部参照先の編集はできません。",
+            )
+            if kind == "extrusions":
+                require(
+                    F.ExtrudeFeature.cast(ft)
+                    and ft.operation == item.get("operation", 3)
+                    and not ft.extentTwo,
+                    "押し出しの種類が異なります。",
+                )
+                param = ft.extentOne.distance
+            else:
+                require(
+                    F.FilletFeature.cast(ft) and ft.edgeSets.count == 1,
+                    "フィレットの種類が異なります。",
+                )
+                param = require(
+                    F.ConstantRadiusFilletEdgeSet.cast(ft.edgeSets.item(0)),
+                    "一定半径のフィレットが必要です。",
+                ).radius
+
+            return param
+
+        # A removed component can still own parameters on its timeline
+        # even when those are absent from Design.allParameters.
+        targets = []
+        for kind in ("planes", "extrusions", "fillets"):
+            for item in inline.get(kind, []):
+                param = dimension(kind, item)
+                assign(param, item["base"], item["target"])
+                targets.append((kind, item, param.name))
+        for change in changes["offsets"]:
+            joint = require(
+                root.joints.itemByName(change["name"]), "剛性ジョイントがありません。"
+            )
+            require(
+                joint.parentComponent == root and motion_info(joint)[0] == "rigid",
+                "別の接続です。",
+            )
+            value = joint.offset.value * 10
+            assign(joint.offset, value, value + change["delta"])
+            targets.append(("joint", change, joint.offset.name))
+        receive_checkpoint(build, p, "複製を再計算し、全履歴・参照版を再照合中")
+        require(d.computeAll(), "アセンブリの再計算に失敗しました。")
+        check_tree()
+        for kind, item, key in targets:
+            param = (
+                root.joints.itemByName(item["name"]).offset
+                if kind == "joint"
+                else dimension(kind, item)
+            )
+            require(
+                param
+                and param.name == key
+                and abs(param.value * 10 - checked[key]) < 1e-5,
+                "寸法に相違があります。",
+            )
+        result = dict(
+            history=len(original["history"]),
+            refs=len(refs),
+            joints=len(original["joints"]),
+            placements=len(original["occ"]),
+            checked=checked,
+            unsaved=not doc.isSaved,
+        )
+        dump(build / "linked-result.json", result)
+        if p.get("leaveOpen"):
+            require(doc.activate(), "未保存の設計を開けません。")
+            keep = True
+        return result
+    finally:
+        if not keep:
+            if doc.isValid and not doc.isSaved:
+                doc.close(False)
+            release_children(app, folder, p, children)
 
 
 def precise_slide_limits(d, joint, bounds):

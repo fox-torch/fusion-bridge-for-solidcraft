@@ -453,6 +453,24 @@ def edits(folder, before, after, parameters=None):
         )
         extrusions.append(dict(item, target=value))
     result = dict(moves=changes, extrusions=extrusions)
+    for item in recipe.get("planes", []):
+        x, y = old[item["id"]], new[item["id"]]
+        if x == y:
+            continue
+        check(
+            x["type"] == "construction_plane"
+            and x["plane"]["type"] == "offset"
+            and x.get("component", 0) == item["component"]
+            and near(number(x["plane"]["distance"], "mm")[0], item["base"]),
+            "作業平面の対応が異なります。",
+        )
+        x["plane"]["distance"] = y["plane"]["distance"]
+        value = number(x["plane"]["distance"], "mm")[0]
+        check(
+            x == y and abs(value) < 1e5,
+            "作業平面の基準やオフセットを確認してください。",
+        )
+        result.setdefault("planes", []).append(dict(item, target=value))
     for item in recipe.get("fillets", []):
         x, y = old[item["id"]], new[item["id"]]
         if x == y:
@@ -467,7 +485,7 @@ def edits(folder, before, after, parameters=None):
         val = number(x["radius"], "mm")[0]
         check(x == y and 0 < val < 1e5, "フィレットの半径を確認してください。")
         result.setdefault("fillets", []).append(dict(item, target=val))
-    for key in ("extrusions", "fillets"):
+    for key in ("extrusions", "fillets", "planes"):
         for change in result.get(key, []):
             siblings = [r for r in recipe[key] if r["index"] == change["index"]]
             changed = [r for r in result[key] if r["index"] == change["index"]]
@@ -620,7 +638,7 @@ def eligible(f, data):
     )
 
 
-def verify_bodies(before, after):
+def verify_bodies(before, after, *, unchanged=()):
     check(len(before) == len(after), "ボディ数が変わりました。")
     # New bodies can be emitted later in the solve. Preserve identity and reject
     # ambiguous duplicates instead of pairing solids by their shape.
@@ -633,11 +651,12 @@ def verify_bodies(before, after):
             x[key] == y[key] for key in ("name", "closed", "faces", "edges", "vertices")
         )
         for key in ("area_mm2", "volume_mm3"):
+            tolerance = 1e-5 if key == "area_mm2" and x["name"] in unchanged else 1e-6
             a, b = x[key], y[key]
             valid &= a == b or (
                 a is not None
                 and b is not None
-                and math.isclose(a, b, abs_tol=0.001, rel_tol=1e-6)
+                and math.isclose(a, b, abs_tol=0.001, rel_tol=tolerance)
             )
         check(
             valid
@@ -669,9 +688,119 @@ def bind(data, recipe, model):
         op = data["operations"][row["index"]]
         if item["id"] not in op["features"]:
             op["features"].append(item["id"])
+        if row.get("historical"):
+            op["links"].append("削除前の加工（最終形状には残りません）")
         if row.get("geometryOnly"):
             op["links"].append("スケッチの曲線のみ（加工との連動なし）")
         op["inline"] = True
+
+
+def check_definitions(index, model, after, info):
+    """Identify imported bodies by generated placement labels, never by geometry."""
+    types = [index["root"]] + [n["type"] for n in index["nodes"]]
+    solids = sum(
+        int(body["solid"])
+        for typ in types
+        for body in index["precise"].get(typ, {}).get("bodies", [])
+    )
+    actual = sum(bool(row["closed"]) for row in after if row["measured_by"] == "smlib")
+    info["geometryCheck"] = dict(
+        bodies=len(after), expectedSolids=solids, closed=actual
+    )
+    by_file = {x["file"]: x["bodies"] for x in index["precise"].values()}
+    labels = {}
+    for row in model["features"]:
+        if row["type"] == "import" and row.get("file") in by_file:
+            for name, item in zip(row["body_names"], by_file[row["file"]], strict=True):
+                labels[name] = item
+    issues = []
+    for row in after:
+        label = re.sub(r"(\[\d+\.\d+\]) \(.*\)$", r"\1", row["name"])
+        body = labels.get(label)
+        if not body:
+            continue
+        if body["solid"] != row["closed"]:
+            reason = "開いた面" if body["solid"] else "閉じた立体に変化"
+        elif body["solid"] and (
+            row["volume_mm3"] is None
+            or not math.isclose(
+                row["volume_mm3"], body["volume"], rel_tol=1e-4, abs_tol=0.001
+            )
+        ):
+            reason = "体積の差"
+        else:
+            continue
+        issues.append([row["name"], reason, body.get("volume"), row["volume_mm3"]])
+    if solids != actual:
+        info["warnings"].append(
+            f"精密形状の閉じた立体数が異なります。Fusion {solids} 件、SolidCraft {actual} 件。開いた面や欠落がないか確認してください。"
+        )
+    if issues:
+        info["geometryCheck"]["issues"] = issues
+        info["warnings"].append(
+            f"形状の要確認箇所が {len(issues)} 件あります。同じフォルダの履歴表で対象ボディを確認できます。"
+        )
+
+
+def precise_assembly(f, base, path, work, info, progress, observe):
+    """Expand untouched occurrences once after solving all local features."""
+    from assembly import mesh_source
+
+    progress("全配置の精密形状を展開中")
+    observe()
+    full = work / "definitions.sc"
+    mesh_source(f, full, precise="available")
+    expected = {x["id"]: x for x in document(full)["features"]}
+    blobs = {}
+
+    def expand(src, dest):
+        model = document(src)
+        promoted = []
+        with zipfile.ZipFile(full) as z:
+            for i, old in enumerate(model["features"]):
+                if old["type"] != "mesh_import":
+                    continue
+                row = expected[old["id"]]
+                check(
+                    old.get("component", 0) == row.get("component", 0)
+                    and old["body_names"] == row["body_names"],
+                    "取込形状の所属が一致しません。",
+                )
+                if row["type"] != "import":
+                    continue
+                model["features"][i] = row
+                promoted.append(row["id"])
+                blob = row["step_blob"]
+                if blob not in blobs:
+                    blobs[blob] = z.read(blob)
+        pack(src, dest, model, blobs)
+        return promoted
+
+    old, new = work / "before.sc", work / "after.sc"
+    expand(base, old)
+    promoted = expand(path, new)
+    observe()
+    progress("全配置のボディと閉じた立体を照合中")
+    before = measures(old, on_wait=observe)
+    after = measures(new, on_wait=observe)
+    check(
+        len(before) == audit_at(f)["stats"]["bodies"],
+        "精密形状のボディ数が異なります。",
+    )
+    # The kernel's integration of curved surface area varies with evaluation
+    # order even for byte-identical STEP operands. Only tolerate this for
+    # untouched imports. Volume, bounds and topology must still agree.
+    lhs = {r["id"]: r for r in document(old)["features"]}
+    unchanged = {
+        n
+        for r in document(new)["features"]
+        if r["type"] == "import" and lhs.get(r["id"]) == r
+        for n in r["body_names"]
+    }
+    verify_bodies(before, after, unchanged=unchanged)
+    idx = read(f / "mesh-index.json")
+    check_definitions(idx, document(old), after, info)
+    return new, promoted
 
 
 def upgrade(f, data, progress, cancelled, *, shapes=False, context=None):
@@ -737,6 +866,11 @@ def upgrade(f, data, progress, cancelled, *, shapes=False, context=None):
 
             path = extend(path, data, recipe, work, baseline, progress, observe)
             b = document(path)
+        if info.get("linkedTimeline") and (f / "deferred.json").exists():
+            path, recipe["shapes"] = precise_assembly(
+                f, base, path, work, info, progress, observe
+            )
+            b = document(path)
         if shapes:
             from assembly_shapes import convert
 
@@ -756,6 +890,7 @@ def upgrade(f, data, progress, cancelled, *, shapes=False, context=None):
                 "targets.json",
                 "source.json",
                 "mapping.json",
+                "pinned-links.json",
                 "dimensions.json",
                 "references.json",
                 "dutchman.json",

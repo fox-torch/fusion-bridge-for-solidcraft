@@ -232,6 +232,7 @@ class Library(G.Window):
             "選択した版を Fusion から読み直して別ファイルに保存します"
         )
         self.fresh_history = button("組立履歴を新規に取り込む…", self.import_assembly)
+        self.linked_document = button("参照付きで Fusion に開く…", self.open_linked)
         self.assembly_file = button(
             "独立 F3D を別ファイルに書き出す…", self.assembly_export
         )
@@ -286,6 +287,7 @@ class Library(G.Window):
             self.editable,
             self.fresh,
             self.fresh_history,
+            self.linked_document,
             self.assembly_file,
             self.preview,
             self.ref,
@@ -689,6 +691,15 @@ class Library(G.Window):
         self.recompute.set_visible(len(rows) == 1 and r.can_recompute)
         self.source.set_visible(
             bool(len(rows) == 1 and r.version and r.folder in self.locations)
+        )
+        self.linked_document.set_visible(
+            bool(
+                len(rows) == 1
+                and r.linked_timeline
+                and r.path
+                and r.f
+                and (r.f / "pinned-links.json").is_file()
+            )
         )
         self.assembly_file.set_visible(
             bool(len(rows) == 1 and r.linked_timeline and r.path)
@@ -1192,6 +1203,19 @@ class Library(G.Window):
     def hide_after_open(self):
         if G.main_level():
             self.destroy()
+
+    def open_linked(self):
+        row = self.row
+        if not row or self.busy:
+            return
+        launch = not ui.fusion_running()
+        if self.alert(
+            "外部参照を保った未保存の組立を Fusion に開きますか？",
+            "保存済みの SC から、照合できる押し出し、作業平面のオフセット、一定半径のフィレット、剛性ジョイントのオフセットを複製に反映します。クラウドには保存しません。参照先の直接編集は行いません。\n開いたコピーは確認後に閉じてください。"
+            + ("\nFusion を起動し、受取元のハブで開きます。" if launch else ""),
+            True,
+        ):
+            self.run_requests([(row, "linked_document", None)], allow=launch)
 
     def assembly_export(self):
         row = self.row
@@ -1828,6 +1852,7 @@ class Library(G.Window):
             self.message("保存内容を確認中")
         else:
             title = {
+                "linked_document": "参照付き組立を複製中",
                 "assembly_file": "独立 F3D を作成中",
                 "assembly_import": "指定版の組立履歴を取得中",
                 "operations": "操作の対応と寸法を確認中",
@@ -1995,6 +2020,10 @@ class Library(G.Window):
                 self.message(f"{len(done)} 件完了")
             return
         if len(done) == 1 and isinstance(done[0][1], str):
+            if self.requests[0][1] == "linked_document":
+                self.message(done[0][1])
+                self.alert("参照付きコピーを開きました", done[0][1])
+                return
             if self.requests[0][1] == "assembly_file":
                 self.message("独立 F3D を保存しました。")
                 self.alert("独立 F3D を保存しました", done[0][1])

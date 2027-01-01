@@ -37,13 +37,30 @@ def transfer(job, requests, locations, local, allow):
 
             progress("確認中")
             try:
-                if operation == "assembly_file":
-                    from linked_export import local_copy
+                if operation in ("assembly_file", "linked_document"):
+                    from linked_export import local_copy, linked_copy
 
                     check(
                         sync.projects().get(sync.validated(row.path)) == row.f,
                         "作業中の SC を確認してください。",
                     )
+                    if operation == "linked_document":
+                        result = linked_copy(
+                            row.f,
+                            row.path,
+                            session,
+                            progress,
+                            job.cancelled,
+                            leave_open=True,
+                        )
+                        if result:
+                            completed.append(
+                                (
+                                    row,
+                                    f"Fusion で未保存のコピーを開きました。履歴 {result['history']} 件、外部参照 {result['refs']} 件。保存する場合は新しい設計名を指定してください。",
+                                )
+                            )
+                        continue
                     target = local_copy(
                         row.f, row.path, session, progress, job.cancelled
                     )
@@ -422,7 +439,7 @@ def transfer(job, requests, locations, local, allow):
                 errors.append(((pending, operation, None), str(exc)[:500]))
             except Exception as exc:
                 if job.cancelled() and (
-                    operation in ("assembly_file", "assembly_import")
+                    operation in ("assembly_file", "assembly_import", "linked_document")
                     or operation == "refresh"
                     and opts
                 ):

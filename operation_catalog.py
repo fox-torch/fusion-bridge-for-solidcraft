@@ -10,6 +10,7 @@ from solid import cli
 
 # Operations whose source name is different from the SolidCraft command.
 ALIASES = {
+    "ConstructionPlane": "construct.plane.offset",
     "CircularPatternFeature": "solid.pattern.circular",
     "RectangularPatternFeature": "solid.pattern.rectangular",
     "PathPatternFeature": "solid.pattern.path",

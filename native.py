@@ -54,8 +54,12 @@ def changes_for(f, path, *, allow_unchanged=False):
     from assembly_timeline import edits as inline_edits
 
     inline = inline_edits(f, old, now)
-    if any(inline.get(k) for k in ("moves", "extrusions", "circles", "fillets")):
+    if any(
+        inline.get(k) for k in ("moves", "extrusions", "circles", "fillets", "planes")
+    ):
         edits["inline"] = inline
+        if inline.get("planes"):
+            lines.append(f"作業平面 {len(inline['planes'])} 件")
         if inline.get("fillets"):
             lines.append(f"フィレット半径 {len(inline['fillets'])} 件")
         if inline.get("circles"):

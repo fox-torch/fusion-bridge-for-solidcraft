@@ -320,8 +320,20 @@ def history_sheet(f):
         + quote(p.name)
         + '">SolidCraft ファイル</a>　<small>Ctrl + F で展開した表を検索</small></div></header>'
     )
-    for note in read(f / "fusion.json")["warnings"]:
+    info = read(f / "fusion.json")
+    for note in info["warnings"]:
         page += "<p>" + escape(note) + "</p>"
+    issues = info.get("geometryCheck", {}).get("issues", [])
+    if issues:
+        page += table(
+            "形状の要確認箇所",
+            ["ボディ", "差異", "Fusion 体積（mm³）", "SolidCraft 体積（mm³）"],
+            [
+                [name, reason, *["—" if v is None else f"{v:.6g}" for v in (a, b)]]
+                for name, reason, a, b in issues
+            ],
+            True,
+        )
     if read(f / "fusion.json").get("four"):
         from whole import edit_fields
 
@@ -352,6 +364,10 @@ def history_sheet(f):
                 if any(row.get("geometryOnly") for row in rows)
                 else "組立内の加工履歴"
             )
+            if any(row.get("historical") for row in rows):
+                label = "削除前の加工"
+            if any(row["kind"] == "construction_plane" for row in rows):
+                label = "作業平面（独立）"
             return label, "、".join("#" + str(row["id"]) for row in rows)
 
         page += table(

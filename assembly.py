@@ -88,6 +88,7 @@ def mesh_source(f, out, root_model=None, *, precise=False):
             if (
                 precise
                 and index["items"][typ]
+                and (not isinstance(precise, set) or typ in precise)
                 and (precise != "available" or typ in index.get("precise", {}))
             ):
                 definition = index.get("precise", {}).get(typ)

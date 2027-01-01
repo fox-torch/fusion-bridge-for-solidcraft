@@ -22,8 +22,8 @@ def plan(f, build):
     )
     model = build / "source.sc"
     check(
-        model.stat().st_size < 64 * 1024**2,
-        "SC の埋め込みは 64 MB 未満に対応しています。",
+        model.stat().st_size <= 512 * 1024**2,
+        "SC は 512 MiB 以下に対応しています。",
     )
     doc = document(model)
     original = read(f / "original.json")
@@ -34,7 +34,12 @@ def plan(f, build):
         not changes["names"]
         and not changes["motion"]
         and not changes["cuts"]
-        and all(not row["component"] for values in inline.values() for row in values),
+        and not inline.get("planes")
+        and all(
+            not row["component"] and not row.get("historical")
+            for values in inline.values()
+            for row in values
+        ),
         "独立 F3D の出力はルートの加工と剛性ジョイントの配置変更に対応しています。",
     )
     # Unconsumed sketches are preserved in the embedded SC only. changes_for
@@ -42,6 +47,7 @@ def plan(f, build):
     separate = {
         x["id"] for x in read(f / "inline.json")["bindings"] if x.get("geometryOnly")
     }
+    separate.update(read(f / "inline.json").get("auxiliary", []))
     root = [
         x for x in doc["features"] if not x.get("component") and x["id"] not in separate
     ]
@@ -190,7 +196,7 @@ def verify(f, build):
 
 
 @contextmanager
-def source_session(session, info):
+def source_session(session, info, *, leave_open=False):
     from cloud_library import fusion_running
     from link import BASE
 
@@ -204,10 +210,12 @@ def source_session(session, info):
     check(owned, "Fusion で受取元のハブを開いてください。作業中のハブは変更しません。")
     owner = read(BASE / "started.json")["owner"]
     rpc("version_hub", fromHub=active, toHub=hub, owner=owner, timeout=120)
+    opened = False
     try:
         yield
+        opened = leave_open
     finally:
-        if fusion_running():
+        if not opened and fusion_running():
             rpc("version_hub", fromHub=hub, toHub=active, owner=owner, timeout=120)
 
 
@@ -257,3 +265,55 @@ def local_copy(f, path, session, progress, cancelled):
     return unique_copy(
         build / "design.f3d", path.with_name(path.stem + "（独立版）.f3d")
     )
+
+
+def linked_copy(f, path, session, progress, cancelled, *, leave_open=False):
+    """Apply supported parameters to an unsaved, revision-pinned Fusion assembly."""
+    info = read(f / "fusion.json")
+    check(
+        info.get("linkedTimeline") and (f / "pinned-links.json").is_file(),
+        "参照版を記録するため、組立履歴を新しく取り込んでください。",
+    )
+    build = f / uuid.uuid4().hex
+    build.mkdir()
+    saved = build / "source.sc"
+    shutil.copyfile(path, saved)
+    changes, _ = changes_for(f, saved, allow_unchanged=True)
+    inline = changes.get("inline", {})
+    check(
+        not changes["motion"]
+        and not changes["cuts"]
+        and not changes["names"]
+        and not inline.get("moves")
+        and not inline.get("circles"),
+        "参照付き複製には押し出し、作業平面のオフセット、一定半径のフィレット、剛性ジョイントのオフセットを反映できます。",
+    )
+    write(build / "changes.json", changes)
+    if cancelled():
+        return
+    progress("元の版と参照先を確認中")
+
+    def observe():
+        if cancelled():
+            (build / "receive.stop").touch(exist_ok=True)
+        if (build / "receive.json").is_file():
+            progress(read(build / "receive.json"))
+
+    from operation_links import release_opened
+
+    with source_session(session, info, leave_open=leave_open):
+        try:
+            check(digest(path) == digest(saved), "準備中に SC が変更されました。")
+            result = rpc(
+                "linked_document",
+                project=f.name,
+                version=info["sourceVersion"],
+                build=build.name,
+                leaveOpen=leave_open,
+                watchReceive=True,
+                timeout=2400,
+                on_wait=observe,
+            )
+        finally:
+            release_opened(f)
+        return result

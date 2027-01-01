@@ -919,7 +919,7 @@ def linked_assembly(work, version, name, progress, cancelled, observe):
             project=work.name,
             version=version,
             precise=True,
-            editableOnly=True,
+            allDefinitions=True,
             watchReceive=True,
             on_wait=observe,
             timeout=2400,
@@ -934,7 +934,7 @@ def linked_assembly(work, version, name, progress, cancelled, observe):
         linked=True,
         native=False,
         linkedTimeline=True,
-        geometryMode="mixed",
+        geometryMode="solid",
         sourceVersion=version,
         sourceHub=rpc("hubs", timeout=60)["active"],
         warnings=[
@@ -942,8 +942,28 @@ def linked_assembly(work, version, name, progress, cancelled, observe):
         ],
     )
     write(work / "source.json", meta)
+    # Ask Fusion once about the active operations. Avoid repeatedly rebuilding
+    # unrelated STEP definitions for each intermediate feature solve.
+    raw = audit_at(work)["history"]
+    indices = machining_indices(
+        dict(
+            operations=[
+                dict(index=i, type=t.split("::")[-1], suppressed=s)
+                for i, (_, t, s, _) in enumerate(raw)
+            ]
+        )
+    )
+    collect(work, indices, progress, cancelled, version)
+    if cancelled():
+        return
+    frames = optional(work, "frames", {})
+    index = read(work / "mesh-index.json")
+    owners = {owner for r in frames.values() for owner in r.get("owners", [])}
+    used = {index["root"]} | {x["type"] for x in index["nodes"] if x["key"] in owners}
+    precise = used.intersection(index["precise"])
+    write(work / "deferred.json", sorted(set(index["precise"]) - precise))
     progress("全配置とジョイントを組立内に復元中")
-    mesh_source(work, work / "geometry.sc", precise="available")
+    mesh_source(work, work / "geometry.sc", precise=precise)
     report = repair(work, work / "geometry.sc", work / "baseline.sc", False)
     meta.update(mapped=len(report["mapping"]), groupCount=report["groups"])
     if report["missing"]:
@@ -957,12 +977,13 @@ def linked_assembly(work, version, name, progress, cancelled, observe):
         if key not in index["precise"]
     )
     if count:
+        meta["geometryMode"] = "mixed"
         meta["warnings"].append(f"{count} ボディは表示用メッシュです。")
     write(work / "fusion.json", meta)
     data = inventory(work)
     if cancelled():
         return
-    collect(work, machining_indices(data), progress, cancelled, version)
+    check(indices == machining_indices(data), "履歴の順序が変化しました。")
     if not cancelled():
         return compile_fresh(work, data, progress, cancelled)
 
@@ -1131,6 +1152,11 @@ def compile_fresh(work, data, progress, cancelled):
     info = read(out / "fusion.json")
     info.pop("origin", None)
     recipe = read(out / "inline.json")
+    if info.get("linkedTimeline") and (out / "pinned-links.json").is_file():
+        from assembly_history import linked_parameters
+
+        linked_parameters(recipe, read(work / "frames.json"))
+        write(out / "inline.json", recipe)
     wanted = set(machining_indices(data))
     bound = {row["index"] for row in recipe["bindings"]}
     info["inAssembly"] = {
@@ -1138,6 +1164,12 @@ def compile_fresh(work, data, progress, cancelled):
         "total": len(wanted),
     }
     sketch_only = {x["index"] for x in recipe["bindings"] if x.get("geometryOnly")}
+    removed = {x["index"] for x in recipe["bindings"] if x.get("historical")}
+    if removed:
+        info["inAssembly"]["historical"] = len(removed)
+        info["warnings"].append(
+            f"{len(removed)} 件は削除前のボディの加工です。履歴の除去操作より前で確認できます。"
+        )
     if sketch_only:
         info["inAssembly"]["sketchOnly"] = len(sketch_only)
         info["warnings"].append(

@@ -35,10 +35,14 @@ def commands(group, cid, body, pose):
             check(len(initial["bodies"]) == 1, "加工前のボディを特定できません。")
         if typ == "MoveFeature":
             check(can_replay(ft), "移動の対象を確認できません。")
+            args = move_args(ft["transform"])
+            args["translate"] = (pose[:3, :3] @ args["translate"]).tolist()
+            if "axis" in args:
+                args["axis"] = (pose[:3, :3] @ args["axis"]).tolist()
             result.append(
                 (
                     "solid.move",
-                    dict(name=name, bodies=[body], **move_args(ft["transform"])),
+                    dict(name=name, bodies=[body], **args),
                 )
             )
             bindings.append((i, name, "move"))
@@ -139,7 +143,12 @@ def extend(src, data, recipe, work, baseline, progress, observe):
             visit(item["component"], path + "+")
 
     visit(0, "")
-    groups = list(source_groups(read(asset(data, "frames.json")), paths))
+    from assembly_history import bridge_operands, restore_auxiliary
+
+    frames = bridge_operands(
+        read(asset(data, "frames.json")), data.get("operations", [])
+    )
+    groups = list(source_groups(frames, paths))
     counts = Counter(c for c, _ in groups)
     plans = []
     bad = []
@@ -291,6 +300,9 @@ def extend(src, data, recipe, work, baseline, progress, observe):
 
     result = solve(src, plans)
     result = restore_sketches(result, groups, recipe, work, baseline, progress, observe)
+    result = restore_auxiliary(
+        result, frames, groups, data, recipe, work, baseline, progress, observe
+    )
     if bad:
         recipe["deferredComponents"] = sorted(set(bad))
     return result
