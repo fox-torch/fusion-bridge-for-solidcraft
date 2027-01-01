@@ -214,10 +214,15 @@ def dispatch(app, base, p):
         return sample_pair(app, folder)
     if action == "discover":
         return discover(app, folder, p)
+    if action == "rebuild_linked":
+        return rebuild_linked(app, folder, p)
     if action == "rebuild_tree":
         return rebuild_tree(app, folder, p)
     if action == "standalone_source":
-        return standalone_source(app, folder, p)
+        try:
+            return standalone_source(app, folder, p)
+        except ReceiveCancelled:
+            return False
     if action == "operation_frames":
         return operation_frames(app, folder, p)
     if action in ("operation_scan", "operation_copy"):
@@ -227,7 +232,10 @@ def dispatch(app, base, p):
     if action == "native_edit":
         return change_native(app, folder, p)
     if action == "geometry":
-        return geometry_index(app, folder, p)
+        try:
+            return geometry_index(app, folder, p)
+        except ReceiveCancelled:
+            return dict(cancelled=True)
     if action == "inspect_copy":
         return inspect_copy(app, folder, p)
     if action == "resolve":
@@ -487,6 +495,17 @@ def set_limits(j, limits):
     m = j.jointMotion
     _, values = motion_info(j)
     for v, pair in zip(values, limits):
+        # Toggling unchanged limits deletes their model parameters and creates
+        # new IDs, breaking references whenever only the drive value changed.
+        if (
+            pair
+            and len(pair) == len(v["limits"])
+            and all(
+                a == b or (a is not None and b is not None and abs(a - b) < 1e-9)
+                for a, b in zip(pair, v["limits"])
+            )
+        ):
+            continue
         lim = getattr(m, v["prop"] + "Limits")
         lim.isMinimumValueEnabled = False
         lim.isMaximumValueEnabled = False
@@ -1229,7 +1248,9 @@ def history(app, doc, d, spec, build, p):
         except Exception as exc:
             raise RuntimeError(f["name"] + " / " + str(exc)) from exc
     for j in spec["joints"]:
-        make_joint(r, occs, j)
+        created = make_joint(r, occs, j)
+        if j["type"] == "slider" and j["limits"] and j["limits"][0]:
+            precise_slide_limits(d, created, j["limits"][0])
     require(d.computeAll(), "再計算失敗")
 
     sequence = audit(d)["history"] if spec.get("seed") else None
@@ -1320,7 +1341,8 @@ def endpoint(j, attr):
 
 
 def origin(j):
-    v = safe_attr(safe_attr(j, "geometryOneTransform"), "translation")
+    frame = safe_attr(j, "geometryOneTransform") or safe_attr(j, "transform")
+    v = safe_attr(frame, "translation") or safe_attr(safe_attr(j, "geometry"), "origin")
     return [x * 10 for x in v.asArray()] if v else None
 
 
@@ -1516,10 +1538,23 @@ def read_snapshot(app, folder, p):
         if source["history"]:
             capture_operations(d, folder, aliases)
         if p.get("operationsOnly"):
+            if p.get("exportSingle") and not doc.documentReferences.count:
+                require(
+                    not (folder / "input.f3d").exists(), "複製先にファイルがあります。"
+                )
+                export(d, folder / "input.f3d", True)
             return dict(
                 version=f.versionId,
                 parent=f.parentFolder.id,
                 linked=doc.documentReferences.count,
+                nested=bool(
+                    doc.documentReferences.count
+                    and any(
+                        o.isReferencedComponent
+                        and (o.nativeObject or o).sourceComponent.parentDesign != d
+                        for o in d.rootComponent.allOccurrences
+                    )
+                ),
             )
         part = None
         if (
@@ -1566,12 +1601,24 @@ def read_snapshot(app, folder, p):
         # A cold download can expose a child whose parent session is still
         # being released. Give Fusion a full event turn before closing it.
         # Keep handles in-process, never identify a user document by its name.
-        deferred = globals().get("pending_closes")
-        if children and p.get("watchReceive") and deferred is not None:
-            dump(folder / "receive-close.json", True)
-            deferred[folder.name] = children
-        else:
-            close_dependencies(app, children)
+        release_children(app, folder, p, children)
+
+
+def opened_dependencies(app, prior, doc):
+    import os
+
+    if not os.getenv("SOLIDCRAFT_LINK_SESSION"):
+        return []
+    return [x for x in app.documents if x not in prior and x != doc]
+
+
+def release_children(app, folder, p, children):
+    deferred = globals().get("pending_closes")
+    if children and p.get("watchReceive") and deferred is not None:
+        dump(folder / "receive-close.json", True)
+        deferred[folder.name] = children
+    else:
+        close_dependencies(app, children)
 
 
 def close_dependencies(app, children):
@@ -1643,7 +1690,7 @@ def export_definition(app, d, c, dest):
 
 
 def geometry_index(app, folder, p, opened=None):
-
+    children = []
     prior = list(app.documents)
     if opened is not None:
         doc = opened
@@ -1653,6 +1700,8 @@ def geometry_index(app, folder, p, opened=None):
         f = require(app.data.findFileById(p["version"]), "取得に失敗")
         require(f.versionId == p["version"], "別の版です。")
         doc = app.documents.open(f, False)
+        if p.get("editableOnly"):
+            children = opened_dependencies(app, prior, doc)
         require(
             not doc.isModified and doc.dataFile.versionId == p["version"],
             "未保存または版が異なります。",
@@ -1699,6 +1748,26 @@ def geometry_index(app, folder, p, opened=None):
             else {}
         )
 
+        active = None
+        if p.get("editableOnly") or (
+            p.get("hybrid")
+            and any(not b.isSolid for c in d.allComponents for b in c.bRepBodies)
+        ):
+            # Get definition-local BRep operands for all feature-bearing components.
+            # A surface elsewhere must not downgrade the entire assembly to a mesh.
+            expand(d)
+            active = set()
+            for i in range(history_count(d)):
+                obj = safe_attr(d.timeline.item(i), "entity")
+                kind = safe_attr(obj, "objectType", "").split("::")[-1]
+                if (
+                    kind == "Sketch"
+                    or kind.endswith("Feature")
+                    and kind != "BaseFeature"
+                ):
+                    owner = safe_attr(obj, "parentComponent")
+                    if owner:
+                        active.add(owner.id)
         precise = {}
         skipped = {}
 
@@ -1711,7 +1780,7 @@ def geometry_index(app, folder, p, opened=None):
                 rows = []
                 items[c.id] = rows
                 rows.extend(component_mesh(c, sub, p.get("full")))
-                if p.get("precise") and rows:
+                if p.get("precise") and rows and (active is None or c.id in active):
                     receive_checkpoint(
                         folder, p, f"精密形状を取得中（部品定義 {len(items)} 件）"
                     )
@@ -1785,6 +1854,7 @@ def geometry_index(app, folder, p, opened=None):
             and (not doc.isSaved or (not doc.isVisible and not doc.isModified))
         ):
             doc.close(False)
+        release_children(app, folder, p, children)
 
 
 def archive(app, folder, p):
@@ -2003,10 +2073,10 @@ def expand(d):
 
 def bodies(d):
     out = {}
-    for o in d.rootComponent.allOccurrences:
-        bs = o.component.bRepBodies
+    for o in [None, *d.rootComponent.allOccurrences]:
+        bs = (o.component if o else d.rootComponent).bRepBodies
         if bs.count:
-            out[o.fullPathName] = [
+            out[o.fullPathName if o else ""] = [
                 dict(
                     volume=b.getPhysicalProperties(
                         F.CalculationAccuracy.HighCalculationAccuracy
@@ -2052,6 +2122,13 @@ def native_read(d):
     )
     result["lengths"] = {
         p.name: p.value * 10 for p in d.allParameters if p.unit == "mm"
+    }
+    result["snapshotLengths"] = {
+        x["name"]: x["index"]
+        for x in dimensions(d)
+        if x["type"] == "adsk::fusion::Snapshot"
+        and x["unit"] == "mm"
+        and x["role"] in ("TranslateAlongX", "TranslateAlongY", "TranslateAlongZ")
     }
     return result
 
@@ -2117,6 +2194,43 @@ def inline_circles(d, plan, build, apply=False):
         dump(build / "inline-circles.json", changes)
 
 
+def inline_fillets(d, plan, build, apply):
+    rows = (plan or {}).get("fillets", [])
+    if not rows:
+        return
+    require(
+        not d.parentDocument.isSaved and not d.parentDocument.documentReferences.count,
+        "独立したコピーが必要です。",
+    )
+    root = d.rootComponent
+    occ = {o.fullPathName: o.component for o in root.allOccurrences}
+    names = {}
+    for row in rows:
+        ft = require(
+            F.FilletFeature.cast(d.timeline.item(row["index"]).entity),
+            "フィレットがありません。",
+        )
+        ft = ft.nativeObject or ft
+        owners = [occ[k] for k in row["owners"]] or [root]
+        require(
+            all(x == ft.parentComponent for x in owners) and ft.edgeSets.count == 1,
+            "フィレットの対応が異なります。",
+        )
+        param = F.ConstantRadiusFilletEdgeSet.cast(ft.edgeSets.item(0)).radius
+        require(
+            param.unit == "mm"
+            and not param.dependencyParameters.count
+            and abs(param.value * 10 - row["base" if apply else "target"]) < 1e-5,
+            "半径または式が変化しています。",
+        )
+        names[row["index"]] = param.name
+        if apply:
+            param.value = row["target"] / 10
+    if apply:
+        dump(build / "inline-radii.json", names)
+        require(d.computeAll(), "フィレットを計算できません。")
+
+
 def inline_extrusions(d, plan, build, apply=False):
     rows = (plan or {}).get("extrusions", [])
     if not rows:
@@ -2137,7 +2251,7 @@ def inline_extrusions(d, plan, build, apply=False):
         owners = [occ[k] for k in row["owners"]] or [r]
         require(
             all(c == ft.parentComponent for c in owners)
-            and ft.operation == 3
+            and ft.operation == row.get("operation", 3)
             and not ft.extentTwo,
             "押し出しの部品か範囲が異なります。",
         )
@@ -2351,6 +2465,7 @@ def change_native(app, folder, p):
         dump(build / "before.json", native_read(d))
         inline_circles(d, changes.get("inline"), build, True)
         inline_extrusions(d, changes.get("inline"), build, True)
+        inline_fillets(d, changes.get("inline"), build, True)
         inline_moves(d, changes.get("inline"), apply=True)
         for item in changes["cuts"]:
             t = d.timeline.item(item["index"])
@@ -2413,6 +2528,8 @@ def change_native(app, folder, p):
             )
             require(motion_info(j)[0] == v["type"], "ジョイント形式が異なります。")
             set_limits(j, v["limits"])
+            if v["type"] == "slider" and v["limits"] and v["limits"][0]:
+                precise_slide_limits(d, j, v["limits"][0])
             for x in v["values"]:
                 setattr(j.jointMotion, x["prop"] + "Value", x["target"] / x["factor"])
             if d.snapshots.hasPendingSnapshot:
@@ -2462,6 +2579,7 @@ def change_native(app, folder, p):
         expand(d)
         inline_circles(d, changes.get("inline"), build)
         inline_extrusions(d, changes.get("inline"), build)
+        inline_fillets(d, changes.get("inline"), build, False)
         inline_moves(d, changes.get("inline"))
         dump(build / "returned.json", native_read(d))
         if p.get("embed"):
@@ -3765,6 +3883,7 @@ def standalone_source(app, folder, p):
         d = design(doc)
         root = wrapper.component
         limit = root.allOccurrences.count
+        previous = limit + 1
         for _ in range(limit + 1):
             require(
                 not doc.isSaved
@@ -3772,26 +3891,37 @@ def standalone_source(app, folder, p):
                 and not wrapper.isReferencedComponent,
                 "独立コピーを確認できません。",
             )
-            pending = [o for o in root.allOccurrences if o.isReferencedComponent]
+            pending = [
+                o for o in d.rootComponent.allOccurrences if o.isReferencedComponent
+            ]
             if not pending:
                 break
+            receive_checkpoint(
+                folder, p, f"外部参照を独立化中（残り {len(pending)} 配置）"
+            )
+            require(len(pending) < previous, "参照が減らないため独立化を中止しました。")
+            previous = len(pending)
+            # Use the full assembly proxy for breakLink. The native occurrence
+            # lacks the parent context and can fail even for a referenced root.
             occ = min(pending, key=lambda o: o.fullPathName.count("+"))
             target = occ.nativeObject or occ
             require(
-                target.sourceComponent.parentDesign == d and target.breakLink(),
+                target.sourceComponent.parentDesign == d and occ.breakLink(),
                 "参照の複製を独立化できません。",
             )
         require(
             not doc.isSaved and not doc.documentReferences.count, "参照が残っています。"
         )
+        receive_checkpoint(folder, p, "独立化した組立を再計算中")
         require(d.computeAll(), "複製を再計算できません。")
+        receive_checkpoint(folder, p, "独立した F3D を書き出し中")
         opts = d.exportManager.createFusionArchiveExportOptions(str(dest), root)
-        d.exportManager.execute(opts)
+        require(d.exportManager.execute(opts), "独立版を書き出せません。")
         require(dest.is_file() and dest.stat().st_size > 0, "独立版を書き出せません。")
         return True
     finally:
         doc.close(False)
-        close_dependencies(app, children)
+        release_children(app, folder, p, children)
 
 
 def frame_poses(root):
@@ -3932,18 +4062,83 @@ def frame_step(app, d, c, folder, i, record, slot):
 
 def frame_input(app, d, folder, i, entity, record):
     """Fusion exposes Move inputs and extrusion profiles only before the feature."""
-    if record["type"] == "MoveFeature":
+    if record["type"] == "FilletFeature":
+        sets = entity.edgeSets
+        require(sets.count == 1, "複数のフィレット半径があります。")
+        edges = require(
+            F.ConstantRadiusFilletEdgeSet.cast(sets.item(0)), "可変半径です。"
+        )
+        record.update(radius=edges.radius.value * 10, tangent=edges.isTangentChain)
+        record["edges"] = []
+        for edge in edges.edges:
+            local = safe_attr(edge, "nativeObject") or edge
+            point = require(safe_attr(local, "pointOnEdge"), "エッジを特定できません。")
+            record["edges"].append([x * 10 for x in point.asArray()])
+    elif record["type"] == "MoveFeature":
         inputs = entity.inputEntities
         record["inputs"] = [[e.objectType, safe_attr(e, "name")] for e in inputs]
     else:
         profile = entity.profile
         record["inputType"] = profile.objectType
-        if profile.objectType.endswith("::Profile"):
-            sketch = profile.parentSketch
+        selected = list(profile) if C.ObjectCollection.cast(profile) else [profile]
+        if selected and all(F.Profile.cast(x) for x in selected):
+            sketch = selected[0].parentSketch
+            require(
+                all(x.parentSketch == sketch for x in selected), "複数のスケッチです。"
+            )
             record.update(
                 sketchIndex=sketch.timelineObject.index,
                 profileCount=sketch.profiles.count,
             )
+
+            def local(item):
+                return safe_attr(item, "nativeObject") or item
+
+            # A single sketch curve can be split into several profile edges.
+            # Region witnesses disambiguate faces with identical outer curves.
+            def witness(profile):
+                profile = local(profile)
+                face = profile.face
+                pt = face.pointOnFace
+                box = profile.boundingBox
+                candidates = [pt, profile.parentSketch.modelToSketchSpace(pt)]
+                valid = [q for q in candidates if abs(q.z) < 1e-6 and box.contains(q)]
+                require(valid, "スケッチ上の領域を特定できません。")
+                require(
+                    all(q.distanceTo(valid[0]) < 1e-6 for q in valid),
+                    "領域の座標系が不明です。",
+                )
+                return [valid[0].x * 10, valid[0].y * 10]
+
+            try:
+                record["regionPoints"] = [witness(x) for x in selected]
+            except Exception as exc:
+                record["regionError"] = str(exc)[:120]
+            curves = [local(x) for x in sketch.sketchCurves]
+            loops = []
+
+            def curve_index(c):
+                obj = local(c.sketchEntity)
+                if obj in curves:
+                    return curves.index(obj)
+                # Profile references can be occurrence proxies. Resolve their
+                # token in this same design and require one native curve.
+                candidates = d.findEntityByToken(obj.entityToken)
+                indices = [
+                    n
+                    for n, x in enumerate(curves)
+                    if any(x == local(y) for y in candidates)
+                ]
+                require(len(indices) == 1, "輪郭の曲線を特定できません。")
+                return indices[0]
+
+            try:
+                for pr in selected:
+                    (outer,) = [loop for loop in pr.profileLoops if loop.isOuter]
+                    loops.append([curve_index(c) for c in outer.profileCurves])
+                record["loops"] = loops
+            except Exception as exc:
+                record["loopError"] = str(exc)[:120]
         record["taper"] = safe_attr(safe_attr(entity, "taperAngle"), "value")
         record["twoSides"] = safe_attr(entity, "extentTwo") is not None
         if profile.objectType.endswith("::BRepFace"):
@@ -4009,6 +4204,9 @@ def operation_frames(app, folder, p):
                 and safe_attr(item, "isSuppressed") == row[2],
                 f"コピーの操作 {i + 1} が一致しません。",
             )
+        final_owners = {}
+        for occ in root.allOccurrences:
+            final_owners.setdefault(occ.component.id, []).append(occ.fullPathName)
         frames = {}
         poses = None
         last = None
@@ -4020,7 +4218,7 @@ def operation_frames(app, folder, p):
             index = i + offset
             record = dict(type=typ)
             try:
-                if typ in ("MoveFeature", "ExtrudeFeature"):
+                if typ in ("MoveFeature", "ExtrudeFeature", "FilletFeature"):
                     timeline.markerPosition = index
                     require(
                         timeline.markerPosition == index, "操作の入力に戻れません。"
@@ -4048,6 +4246,9 @@ def operation_frames(app, folder, p):
                     "操作の実体が一致しません。",
                 )
                 record.update(frame_details(entity, root, typ))
+                if record.get("component") and not record.get("root"):
+                    record["owners"] = final_owners.get(record["component"], [])
+
                 try:
                     frame_geometry(app, d, root, folder, i, entity, record, prefix)
                 except Exception as exc:
@@ -4414,6 +4615,214 @@ def edit_part(app, folder, p):
     finally:
         if doc.isValid and not doc.isSaved and doc in list(app.documents):
             doc.close(False)
+
+
+def precise_slide_limits(d, joint, bounds):
+    # JointLimits writes via the display precision. Override the generated
+    # parameter expression in the new design, without changing user preferences.
+    motion = joint.jointMotion
+    for side, target in zip(("Minimum", "Maximum"), bounds):
+        if target is None:
+            continue
+        value = getattr(motion.slideLimits, side.lower() + "Value")
+        if abs(value * 10 - target) < 1e-7:
+            continue
+        candidates = [
+            p
+            for p in d.allParameters
+            if safe_attr(p, "createdBy") == joint
+            and p.unit == "mm"
+            and str(safe_attr(p, "role", "")).endswith(side)
+        ]
+        require(len(candidates) == 1, "スライダの制限寸法を特定できません。")
+        candidates[0].expression = f"{target:.12f} mm"
+        require(
+            abs(
+                getattr(joint.jointMotion.slideLimits, side.lower() + "Value") * 10
+                - target
+            )
+            < 1e-6,
+            "スライダの制限寸法を再現できません。",
+        )
+
+
+def rebuild_linked(app, folder, p):
+    """Independent, explicitly partial export. Only read from the pinned document."""
+    build = folder / pick_id(p["build"])
+
+    def get(path):
+        return json.loads(path.read_text(encoding="utf8"))
+
+    spec = get(build / "assembly.json")
+    original = get(folder / "original.json")
+    info = get(folder / "fusion.json")
+    require(
+        info.get("linkedTimeline")
+        and info.get("sourceVersion")
+        and info["sourceVersion"] == p["version"],
+        "版を確認できません。",
+    )
+    ref = require(app.data.findFileById(p["version"]), "元の設計が見つかりません。")
+    require(ref.versionId == p["version"], "指定版が異なります。")
+    prior = list(app.documents)
+    src = app.documents.open(ref, False)
+    children = opened_dependencies(app, prior, src)
+    doc = None
+    try:
+        require(
+            src and not src.isModified and src.dataFile.versionId == p["version"],
+            "指定版が異なります。",
+        )
+        original_design = design(src)
+        source = original_design.rootComponent
+        aliases = separate_names(source)
+        actual = audit(original_design, aliases)
+        require(
+            actual["stats"] == original["stats"]
+            and actual["history"] == original["history"]
+            and actual["occ"] == original["occ"],
+            "元の組立に相違があります。",
+        )
+        occs = {named(o.fullPathName, o, aliases): o for o in source.allOccurrences}
+        require(
+            len(occs) == len(spec["nodes"]) == len(original["occ"]),
+            "配置数を確認できません。",
+        )
+        doc, d = blank(app)
+        root = d.rootComponent
+        mgr = F.TemporaryBRepManager.get()
+
+        def clone(c, target):
+            for b in c.bRepBodies:
+                body = require(
+                    target.bRepBodies.add(mgr.copy(b)), "基準形状の複製に失敗しました。"
+                )
+                body.name = b.name
+
+        if not spec["root"]:
+            clone(source, root)
+        defs = {}
+        objects = {"": root}
+        current = {}
+        for i, node in enumerate(spec["nodes"]):
+            if not i % 64:
+                receive_checkpoint(build, p, f"組立形状を複製中（{i} / {len(occs)}）")
+            k, parent = node["key"], node["parent"]
+            part = occs[k].component
+            owner = objects[parent]
+            key = (owner.id, part.id, k if node["branch"] else None)
+            placement = C.Matrix3D.create()
+            for row in range(3):
+                for col in range(4):
+                    placement.setCell(
+                        row, col, node["local"][row][col] / (10 if col == 3 else 1)
+                    )
+            if key in defs:
+                occ = owner.occurrences.addExistingComponent(defs[key], placement)
+            else:
+                occ = owner.occurrences.addNewComponent(placement)
+                comp = occ.component
+                comp.name = part.name
+                clone(part, comp)
+                defs[key] = comp
+            objects[k] = occ.component
+            current[k] = (
+                occ.createForAssemblyContext(current[parent]) if parent else occ
+            )
+        require(
+            not doc.isSaved and not doc.documentReferences.count,
+            "独立した組立ではありません。",
+        )
+        desired = get(build / "changes.json")["poses"]
+
+        def mismatches():
+            return [
+                key
+                for key, o in current.items()
+                if any(abs(x - y) > 1e-5 for x, y in zip(matrix(o), desired[key]))
+            ]
+
+        # addExistingComponent can compose the insertion transform with an
+        # existing occurrence. Set absolute world poses on the proxies.
+        drift = mismatches()
+        if drift:
+            receive_checkpoint(build, p, f"共有部品の配置を照合中（{len(drift)} 配置）")
+            targets = []
+            for k in drift:
+                transform = C.Matrix3D.create()
+                for i, v in enumerate(desired[k]):
+                    transform.setCell(i // 4, i % 4, v / 10 if i % 4 == 3 else v)
+                targets.append(transform)
+            require(
+                root.transformOccurrences([current[k] for k in drift], targets, False),
+                "共有部品を配置できません。",
+            )
+            require(not mismatches(), "共有部品の配置が異なります。")
+        d.designType = F.DesignTypes.ParametricDesignType
+        receive_checkpoint(build, p, "ルートの加工履歴を再計算中")
+        sketches = {}
+        for row in spec["root"]:
+            replay(root, row, d, sketches)
+        for i, j in enumerate(spec["joints"]):
+            if not i % 10:
+                receive_checkpoint(
+                    build, p, f"接続を復元中（{i} / {len(spec['joints'])}）"
+                )
+            j = dict(j, curve_axis=True)
+            # As-built motion starts at zero in the current assembly pose.
+            j["limits"] = [
+                [
+                    bound - v["base"] if bound is not None else None
+                    for bound in v["limits"]
+                ]
+                for v in j["values"]
+            ]
+            created = make_joint(root, current, j)
+            if j["type"] == "slider":
+                precise_slide_limits(d, created, j["limits"][0])
+        for group in spec["groups"]:
+            collection = C.ObjectCollection.create()
+            for k in group["members"]:
+                collection.add(current[k])
+            require(
+                root.rigidGroups.add(collection, False),
+                "剛性グループを作成できません。",
+            )
+        require(d.computeAll(), "複製を再計算できません。")
+        if d.snapshots.hasPendingSnapshot:
+            d.snapshots.add()
+        mapping = {k: v.fullPathName for k, v in current.items()}
+        require(len(set(mapping.values())) == len(mapping), "配置名が重複しています。")
+        dump(build / "remap.json", mapping)
+        dump(build / "applied.json", audit(d))
+        receive_checkpoint(build, p, "独立 F3D を書き出し中")
+        embed(root, build / "source.sc")
+        export(d, build / "design.f3d", True)
+    finally:
+        if doc and doc.isValid and not doc.isSaved:
+            doc.close(False)
+        if (
+            src
+            and src not in prior
+            and src.isValid
+            and not src.isVisible
+            and not src.isModified
+        ):
+            src.close(False)
+        release_children(app, folder, p, children)
+    receive_checkpoint(build, p, "独立 F3D を開き直して照合中")
+    probe = load_archive(app, build / "design.f3d")
+    try:
+        d = design(probe)
+        require(
+            not probe.documentReferences.count, "独立 F3D に外部参照が残っています。"
+        )
+        dump(build / "returned.json", audit(d))
+        dump(build / "returned-dimensions.json", dimensions(d))
+        require(extract(d.rootComponent, build), "SC を再取得できません。")
+        return stats(d)
+    finally:
+        probe.close(False)
 
 
 def rebuild_tree(app, folder, p):

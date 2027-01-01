@@ -194,6 +194,13 @@ def profile_chain(group, original, ops, work):
     return indices, features
 
 
+def has_timeline(f):
+    return (f / "base.f3d").is_file() or (
+        (f / "fusion.json").is_file()
+        and read(f / "fusion.json").get("linkedTimeline", False)
+    )
+
+
 def compile_model(f, data, work, progress):
     src = f / "baseline.sc"
     model = document(src)
@@ -217,7 +224,7 @@ def compile_model(f, data, work, progress):
         if not feature.get("suppressed"):
             current[feature.get("component", 0)].append(feature)
     recipe = dict(bindings=[], moves=[], root=[], extrusions=[])
-    rebuild = not (f / "base.f3d").is_file()
+    rebuild = not has_timeline(f)
     blobs = {}
     replacements = {}
     generated = set()
@@ -320,6 +327,14 @@ def compile_model(f, data, work, progress):
             (i, r) for i, r in group if r["type"] == "MoveFeature" and can_replay(r)
         ]
         if not moves or len({r["inputs"][0][1] for i, r in moves}) != 1:
+            continue
+        if any(
+            i > moves[0][0]
+            and r["type"].endswith("Feature")
+            and r["type"] != "MoveFeature"
+            for i, r in group
+        ):
+            # Later material edits must be replayed in the same chain.
             continue
         active = [x for x in existing if x["type"] == "move"]
         if len(active) == 1 and len(active[0].get("bodies", [])) == 1:
@@ -438,6 +453,29 @@ def edits(folder, before, after, parameters=None):
         )
         extrusions.append(dict(item, target=value))
     result = dict(moves=changes, extrusions=extrusions)
+    for item in recipe.get("fillets", []):
+        x, y = old[item["id"]], new[item["id"]]
+        if x == y:
+            continue
+        check(
+            x["type"] == "fillet"
+            and x.get("component", 0) == item["component"]
+            and near(number(x["radius"], "mm")[0], item["base"]),
+            "フィレットの対応が異なります。",
+        )
+        x["radius"] = y["radius"]
+        val = number(x["radius"], "mm")[0]
+        check(x == y and 0 < val < 1e5, "フィレットの半径を確認してください。")
+        result.setdefault("fillets", []).append(dict(item, target=val))
+    for key in ("extrusions", "fillets"):
+        for change in result.get(key, []):
+            siblings = [r for r in recipe[key] if r["index"] == change["index"]]
+            changed = [r for r in result[key] if r["index"] == change["index"]]
+            check(
+                len(changed) == len(siblings)
+                and all(near(x["target"], change["target"]) for x in changed),
+                "共有部品の全配置で同じ寸法を指定してください。",
+            )
     for item in recipe.get("circles", []):
         x, y = old[item["id"]], new[item["id"]]
         if x == y:
@@ -524,6 +562,21 @@ def edits(folder, before, after, parameters=None):
     return result
 
 
+def machining_indices(data):
+    """Structural links already come from the final assembly and operation_targets.
+    Avoid rolling through thousands of unchanged placements during a fresh import.
+    """
+    return [
+        op["index"]
+        for op in data["operations"]
+        if not op["suppressed"]
+        and (
+            op["type"] in ("Sketch", "ConstructionPlane")
+            or (op["type"].endswith("Feature") and op["type"] != "BaseFeature")
+        )
+    ]
+
+
 def indices(data):
     from operation_frames import candidates
 
@@ -553,24 +606,28 @@ def eligible(f, data):
         and (f / "baseline.sc").is_file()
         and (f / "mapping.json").is_file()
         and not (f / "inline.json").exists()
-        and ((f / "base.f3d").is_file() or (f / "local-cache.json").is_file())
+        and (has_timeline(f) or (f / "local-cache.json").is_file())
         and data.get("assets")
     ):
         return False
     frames = read(asset(data, "frames.json"))
     return any(wholly_mesh(op) for op in data["operations"]) or any(
         can_replay(row)
-        and row["type"] == "MoveFeature"
-        or (
-            row.get("sketchIndex") is not None
-            and ((f / "base.f3d").is_file() or row.get("root"))
-        )
+        or row.get("edges")
+        and row.get("radius")
+        or (row.get("sketchIndex") is not None and (has_timeline(f) or row.get("root")))
         for row in frames.values()
     )
 
 
 def verify_bodies(before, after):
     check(len(before) == len(after), "ボディ数が変わりました。")
+    # New bodies can be emitted later in the solve. Preserve identity and reject
+    # ambiguous duplicates instead of pairing solids by their shape.
+    if len(set(x["name"] for x in before)) == len(before):
+        before, after = (
+            sorted(rows, key=lambda x: x["name"]) for rows in (before, after)
+        )
     for x, y in zip(before, after):
         valid = all(
             x[key] == y[key] for key in ("name", "closed", "faces", "edges", "vertices")
@@ -612,6 +669,8 @@ def bind(data, recipe, model):
         op = data["operations"][row["index"]]
         if item["id"] not in op["features"]:
             op["features"].append(item["id"])
+        if row.get("geometryOnly"):
+            op["links"].append("スケッチの曲線のみ（加工との連動なし）")
         op["inline"] = True
 
 
@@ -673,6 +732,11 @@ def upgrade(f, data, progress, cancelled, *, shapes=False, context=None):
         progress("全ボディの形状・配置とジョイントを照合中")
         baseline = measures(base, on_wait=observe)
         verify_bodies(baseline, measures(path, on_wait=observe))
+        if has_timeline(f) and not read(f / "mapping.json").get("wrapper"):
+            from assembly_series import extend
+
+            path = extend(path, data, recipe, work, baseline, progress, observe)
+            b = document(path)
         if shapes:
             from assembly_shapes import convert
 
@@ -684,9 +748,7 @@ def upgrade(f, data, progress, cancelled, *, shapes=False, context=None):
             "この構成で置き換えを確認できる加工や形状がありません。",
         )
         observe()
-        check(
-            context or (f / "base.f3d").is_file(), "独立した F3D を用意してください。"
-        )
+        check(context or has_timeline(f), "独立した F3D を用意してください。")
         new = context(f) if context else new_project()
         try:
             for name in (
@@ -723,6 +785,11 @@ def upgrade(f, data, progress, cancelled, *, shapes=False, context=None):
                     if k in data
                 }
             )
+            if "stage" in saved.get("assets", {}):
+                saved.pop("assets")
+                for op in saved["operations"]:
+                    if op.get("frame"):
+                        op["frame"].pop("copy", None)
             bind(saved, recipe, b)
             observe()
             save_index(new, saved)

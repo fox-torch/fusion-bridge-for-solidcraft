@@ -36,7 +36,7 @@ def poses(doc, wrapper):
     return result
 
 
-def changes_for(f, path):
+def changes_for(f, path, *, allow_unchanged=False):
     source = audit_at(f)
     mapping = read(f / "mapping.json")
     base = f / "baseline.sc"
@@ -54,8 +54,10 @@ def changes_for(f, path):
     from assembly_timeline import edits as inline_edits
 
     inline = inline_edits(f, old, now)
-    if inline.get("moves") or inline.get("extrusions") or inline.get("circles"):
+    if any(inline.get(k) for k in ("moves", "extrusions", "circles", "fillets")):
         edits["inline"] = inline
+        if inline.get("fillets"):
+            lines.append(f"フィレット半径 {len(inline['fillets'])} 件")
         if inline.get("circles"):
             lines.append(f"スケッチの直径 {len(inline['circles'])} 件")
         if inline.get("moves"):
@@ -157,7 +159,28 @@ def changes_for(f, path):
         old == now,
         "未対応の変更が含まれています。部品構成、拘束、加工の追加・削除は反映できません。",
     )
-    check(lines, "対応する寸法またはジョイントの変更を検出できませんでした。")
+    if not lines:
+        check(
+            allow_unchanged
+            and all(near(targets[k], v[1]) for k, v in source["occ"].items()),
+            "対応する寸法またはジョイントの変更を検出できませんでした。",
+        )
+    series = [
+        x
+        for key in ("extrusions", "fillets")
+        for x in inline.get(key, [])
+        if x.get("body")
+    ]
+    if series:
+        actual = measures(path)
+        for row in series:
+            match = [b for b in actual if b["name"] == row["body"]]
+            check(
+                len(match) == 1 and match[0]["closed"],
+                "編集後のボディを識別できません。",
+            )
+            for owner in row["owners"] or [""]:
+                edits.setdefault("seriesVolumes", {})[owner] = match[0]["volume_mm3"]
     if mapping.get("solids"):
         solids = {v["name"]: v for v in measures(path)}
         check(
@@ -236,16 +259,37 @@ def confirm_edit(b, embed):
     extrusions = changes.get("inline", {}).get("extrusions", [])
     if extrusions:
         lengths = read(b / "inline-lengths.json")
-        check(len(lengths) == len(extrusions), "押し出しの対応が重複しています。")
+        check(
+            len(lengths) == len({x["index"] for x in extrusions}),
+            "押し出しの対応が重複しています。",
+        )
         for row in extrusions:
             key = lengths[str(row["index"])]
-            check(near(expected[key], row["base"]), "押し出しの元寸法が異なります。")
+            check(
+                near(before["lengths"][key], row["base"]),
+                "押し出しの元寸法が異なります。",
+            )
             expected[key] = row["target"]
+    for row in changes.get("inline", {}).get("fillets", []):
+        key = read(b / "inline-radii.json")[str(row["index"])]
+        check(near(expected[key], row["base"]), "元の半径が一致しません。")
+        expected[key] = row["target"]
     for item in changes["offsets"]:
         expected[before["offsetNames"][item["name"]]] += item["delta"]
     for v in changes["cuts"]:
         if v["depth"] is not None:
             expected[v["distance"]] = v["depth"]
+    # A new position snapshot can introduce new translation parameters.
+    # Only allow parameters actually owned by an appended snapshot. Placement
+    # matrices and the joint drive itself are independently checked below.
+    if extra and changes["motion"]:
+        for name, i in after.get("snapshotLengths", {}).items():
+            if (
+                name not in expected
+                and i is not None
+                and len(hist) <= i < len(after["history"])
+            ):
+                expected[name] = after["lengths"][name]
     check(
         expected.keys() == after["lengths"].keys()
         and all(near(value, after["lengths"][k]) for k, value in expected.items()),
@@ -316,10 +360,10 @@ def confirm_edit(b, embed):
         scales = {
             owner: ex["target"] / ex["base"]
             for ex in extrusions
-            for owner in ex["owners"]
+            for owner in ex["owners"] or [""]
         }
         for item in diameters:
-            for owner in item["owners"]:
+            for owner in item["owners"] or [""]:
                 scales[owner] = (
                     scales.get(owner, 1) * (item["target"] / item["base"]) ** 2
                 )
@@ -328,7 +372,7 @@ def confirm_edit(b, embed):
             start_matrix, end_matrix = (
                 np.asarray(move[k]).reshape(4, 4) for k in ("base", "target")
             )
-            for owner in move["owners"]:
+            for owner in move["owners"] or [""]:
                 if not near(start_matrix[:3, :3], end_matrix[:3, :3]):
                     shifts[owner] = None
                 elif shifts.get(owner, 0) is not None:
@@ -341,6 +385,18 @@ def confirm_edit(b, embed):
         )
         for owner, rows in before["bodies"].items():
             current = after["bodies"][owner]
+            if owner in changes.get("seriesVolumes", {}):
+                check(
+                    len(rows) == len(current) == 1
+                    and math.isclose(
+                        current[0]["volume"],
+                        changes["seriesVolumes"][owner],
+                        rel_tol=1e-4,
+                        abs_tol=0.001,
+                    ),
+                    "変更後の形状の体積が一致しません。",
+                )
+                continue
             if owner in scales:
                 check(
                     len(rows) == len(current) == 1

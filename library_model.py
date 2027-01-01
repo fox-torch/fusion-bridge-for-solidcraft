@@ -34,6 +34,7 @@ class Design:
     fidelity: str = ""
     linked: int = 0
     can_recompute: bool = False
+    linked_timeline: bool = False
 
     @property
     def display_state(self):
@@ -186,6 +187,7 @@ def catalogue():
                 refs,
                 path.stat().st_mtime,
                 fidelity=fidelity,
+                linked_timeline=bool(info.get("linkedTimeline")),
                 can_recompute=bool(
                     not info.get("linked")
                     and not link.get("head")

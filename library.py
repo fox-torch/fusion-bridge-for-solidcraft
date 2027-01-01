@@ -331,18 +331,46 @@ def history_sheet(f):
             edit_fields(f),
             True,
         )
-    from whole import historical_joint
+    if (f / "inline.json").is_file():
+        from assembly_timeline import machining_indices
 
-    previous = historical_joint(f, a)
+        history = a["history"]
+        operations = [
+            dict(index=i, type=h[1].split("::")[-1], suppressed=h[2])
+            for i, h in enumerate(history)
+        ]
+        bindings = {}
+        for item in read(f / "inline.json")["bindings"]:
+            bindings.setdefault(item["index"], []).append(item)
+
+        def describe(index):
+            rows = bindings.get(index, [])
+            if not rows:
+                return "個別編集未対応", "—"
+            label = (
+                "スケッチの曲線のみ"
+                if any(row.get("geometryOnly") for row in rows)
+                else "組立内の加工履歴"
+            )
+            return label, "、".join("#" + str(row["id"]) for row in rows)
+
+        page += table(
+            "組立内の加工・スケッチ・作業平面",
+            ["順序", "名称", "種類", "SolidCraft での編集", "フィーチャ ID"],
+            [
+                (i + 1, history[i][0], operations[i]["type"], *describe(i))
+                for i in machining_indices(dict(operations=operations))
+            ],
+            True,
+        )
+
     jrows = [
         (x["name"], x["type"], x["a"] or "取得不可", x["b"] or "取得不可")
         for x in a["joints"]
     ]
     if missing:
         page += table(
-            "履歴のみのジョイント（1482で作成、1486で旧モーターを除去）"
-            if previous
-            else "未変換のジョイント",
+            "未変換のジョイント",
             ["名称", "種類", "接続 A", "接続 B"],
             [jrows[i] for i in sorted(missing)],
             True,

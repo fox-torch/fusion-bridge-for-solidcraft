@@ -179,7 +179,7 @@ def bind(data, frames):
     return data
 
 
-def store_assets(stage):
+def store_assets(stage, *, fresh=False):
     from auto_export import digest
     import json
     from tempfile import TemporaryDirectory
@@ -193,6 +193,9 @@ def store_assets(stage):
             and path.is_file()
         ):
             files[path.name] = digest(path)
+    if fresh:
+        # A new conversion must never open an older bundle, even for identical data.
+        return dict(files=files, stage=stage)
     folder = (
         LIB
         / "operation-index"
@@ -212,13 +215,20 @@ def store_assets(stage):
 def asset(data, name):
     from auto_export import digest
 
+    from pathlib import Path
+
     ref = data["assets"]
+    local = ref.get("stage")
+    # Only in-memory Paths are accepted. A persisted index cannot redirect reads.
     check(
-        re.fullmatch("[0-9a-f]{64}", ref["id"])
+        (
+            isinstance(local, Path)
+            or (local is None and re.fullmatch("[0-9a-f]{64}", ref["id"]))
+        )
         and re.fullmatch(r"frames\.json|frame-\d+-\d+\.step", name),
         "操作ファイルの名前が不正です。",
     )
-    path = LIB / "operation-index" / ref["id"] / name
+    path = (local or LIB / "operation-index" / ref["id"]) / name
     check(
         not path.is_symlink()
         and path.is_file()

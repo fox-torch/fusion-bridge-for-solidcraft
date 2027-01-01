@@ -466,6 +466,60 @@ def edit_copy(f, stage, edits, progress, cancelled):
     return out
 
 
+def release_opened(stage):
+    import time
+
+    marker = stage / "receive-close.json"
+    if not marker.exists():
+        return
+    for _ in range(10):
+        try:
+            done = rpc("release_receive", project=stage.name, timeout=30)
+        except RuntimeError:
+            from cloud_library import fusion_running
+
+            if fusion_running():
+                if _ == 0:
+                    continue
+                raise
+            # No temporary document can remain in an exited session.
+            done = True
+        if done:
+            marker.unlink(missing_ok=True)
+            return
+        time.sleep(0.2)
+    raise RuntimeError("参照先の文書を閉じられません。")
+
+
+def fresh_cloud(row, scope, session, progress, cancelled):
+    """Use only the selected version address, never a prior local project."""
+    stage = new_project()
+    try:
+        result = scan_linked(
+            None,
+            row.version,
+            scope["hub"],
+            session,
+            progress,
+            cancelled,
+            fresh=(stage, scope["id"], row.name),
+        )
+        if not result or cancelled():
+            return
+        if result != stage:
+            return result
+        if not cancelled():
+            return fresh_assembly(
+                stage / "input.f3d",
+                row.name,
+                progress,
+                cancelled,
+                expected=audit_at(stage),
+            )
+    finally:
+        shutil.rmtree(stage, ignore_errors=True)
+
+
 def scan_linked(
     f,
     version,
@@ -477,22 +531,25 @@ def scan_linked(
     inspect_stage=None,
     owned=None,
     independent=False,
+    fresh=None,
 ):
     """Inspect a pinned assembly without exporting, resolving to latest or saving it."""
     from link import BASE
     from cloud_library import fusion_running
-    import time
 
-    info = read(f / "fusion.json")
-    check(
-        info.get("linked") and version and version == info.get("version"),
-        "受取時の版を確認できません。",
-    )
+    if fresh:
+        check(version and fresh[1], "取得する版とフォルダを確認してください。")
+    else:
+        info = read(f / "fusion.json")
+        check(
+            info.get("linked") and version and version == info.get("version"),
+            "受取時の版を確認できません。",
+        )
     if owned is None:
         owned = not fusion_running()
     session.connect(True)
     active = rpc("hubs", timeout=60)["active"]
-    stage = inspect_stage or new_project()
+    stage = fresh[0] if fresh else inspect_stage or new_project()
     switched = False
     if hub and active != hub:
         check(
@@ -501,21 +558,51 @@ def scan_linked(
         owner = read(BASE / "started.json")["owner"]
         rpc("version_hub", fromHub=active, toHub=hub, owner=owner, timeout=120)
         switched = True
+
+    last = None
+
+    def observe():
+        nonlocal last
+        if cancelled():
+            (stage / "receive.stop").touch(exist_ok=True)
+        message = stage / "receive.json"
+        if message.is_file():
+            current = read(message)
+            if current != last:
+                progress(current)
+                last = current
+
+    def release():
+        release_opened(stage)
+
+    def detach():
+        progress("指定版の外部参照を未保存のアセンブリ内で独立化中")
+        try:
+            completed = rpc(
+                "standalone_source",
+                project=stage.name,
+                version=version,
+                timeout=2400,
+                watchReceive=True,
+                on_wait=observe,
+            )
+        finally:
+            release()
+        return stage if completed and not cancelled() else None
+
     try:
         if inspect_stage is not None and independent:
-            progress("指定版の外部参照を未保存のアセンブリ内で独立化中")
-            rpc("standalone_source", project=stage.name, version=version, timeout=2400)
-            return stage
+            if (stage / "nested.json").exists():
+                return linked_assembly(
+                    stage, version, info["name"], progress, cancelled, observe
+                )
+            return detach()
         if inspect_stage is not None:
             from operation_frames import collect
             from assembly_timeline import indices
 
             collect(stage, indices(inventory(f, stage)), progress, cancelled, version)
             return stage
-
-        def observe():
-            if cancelled():
-                (stage / "receive.stop").touch(exist_ok=True)
 
         progress("指定版の参照先と全加工を読み取り中")
         try:
@@ -525,20 +612,30 @@ def scan_linked(
                 version=version,
                 part=True,
                 operationsOnly=True,
+                exportSingle=bool(fresh),
                 watchReceive=True,
                 on_wait=observe,
             )
         finally:
-            if (stage / "receive-close.json").exists():
-                for _ in range(10):
-                    if rpc("release_receive", project=stage.name, timeout=30):
-                        break
-                    time.sleep(0.2)
-                else:
-                    raise RuntimeError("参照先の文書を閉じられません。")
+            release()
         if cancelled() or response.get("cancelled"):
             return
         actual = read(stage / "original.json")
+        if response.get("nested"):
+            write(stage / "nested.json", True)
+        if fresh:
+            check(
+                response["version"] == version and response["parent"] == fresh[1],
+                "指定した版またはフォルダと一致しません。",
+            )
+            check(actual["occ"], "アセンブリを選択してください。")
+            if response.get("nested"):
+                # Breaking each nested occurrence creates a separate undo state in
+                # Fusion. Capture the version in situ and roll only the unsaved insert.
+                return linked_assembly(
+                    stage, version, fresh[2], progress, cancelled, observe
+                )
+            return detach() if response["linked"] else stage
         baseline = audit_at(f)
         check(
             response["version"] == version
@@ -699,7 +796,7 @@ def review_copy(f, row, scope, job, session, progress, allow):
         if edits == "fresh" and not job.cancelled():
             check(stage and data["fresh"], "元のアセンブリを開き直してください。")
             if not available:
-                scan_linked(
+                converted = scan_linked(
                     f,
                     row.version,
                     scope["hub"],
@@ -710,6 +807,8 @@ def review_copy(f, row, scope, job, session, progress, allow):
                     owned=owned,
                     independent=True,
                 )
+                if converted != stage:
+                    return converted
             session.connect(False)
             return fresh_assembly(
                 stage / "input.f3d",
@@ -808,20 +907,87 @@ def edit_sc(f, fields, edits, path, progress, cancelled):
         return new
 
 
+def linked_assembly(work, version, name, progress, cancelled, observe):
+    from assembly import mesh_source, repair
+    from assembly_timeline import machining_indices
+    from operation_frames import collect
+
+    progress("参照先の配置と加工対象の精密形状を取得中")
+    try:
+        rpc(
+            "geometry",
+            project=work.name,
+            version=version,
+            precise=True,
+            editableOnly=True,
+            watchReceive=True,
+            on_wait=observe,
+            timeout=2400,
+        )
+    finally:
+        release_opened(work)
+    if cancelled():
+        return
+    meta = dict(
+        name=name,
+        assembly=True,
+        linked=True,
+        native=False,
+        linkedTimeline=True,
+        geometryMode="mixed",
+        sourceVersion=version,
+        sourceHub=rpc("hubs", timeout=60)["active"],
+        warnings=[
+            "外部参照を含む独立 SC です。元のリンクの更新は追従しません。完全な履歴付き F3D としての送信はできません。"
+        ],
+    )
+    write(work / "source.json", meta)
+    progress("全配置とジョイントを組立内に復元中")
+    mesh_source(work, work / "geometry.sc", precise="available")
+    report = repair(work, work / "geometry.sc", work / "baseline.sc", False)
+    meta.update(mapped=len(report["mapping"]), groupCount=report["groups"])
+    if report["missing"]:
+        meta["warnings"].append(
+            f"ジョイント {len(report['missing'])} 件は接続を確認できません。"
+        )
+    index = read(work / "mesh-index.json")
+    count = sum(
+        len(index["items"][key])
+        for key in [index["root"]] + [n["type"] for n in index["nodes"]]
+        if key not in index["precise"]
+    )
+    if count:
+        meta["warnings"].append(f"{count} ボディは表示用メッシュです。")
+    write(work / "fusion.json", meta)
+    data = inventory(work)
+    if cancelled():
+        return
+    collect(work, machining_indices(data), progress, cancelled, version)
+    if not cancelled():
+        return compile_fresh(work, data, progress, cancelled)
+
+
 def fresh_assembly(source, name, progress, cancelled, *, expected=None):
     """Start only from an independent F3D. No project metadata or previous conversion."""
     from auto_export import digest
     from assembly import mesh_source, repair, verify_solids
-    from assembly_timeline import indices, upgrade
+    from assembly_timeline import machining_indices
     from operation_frames import collect
 
     work = new_project()
     keep = False
     try:
+        last = None
 
         def observe():
+            nonlocal last
             if cancelled():
                 (work / "receive.stop").touch(exist_ok=True)
+            if (work / "receive.json").exists():
+                msg = read(work / "receive.json")
+                if last != msg:
+                    progress(msg)
+                    last = msg
 
         def proceed():
             check(not cancelled(), "読み込みを中止しました。")
@@ -872,6 +1038,7 @@ def fresh_assembly(source, name, progress, cancelled, *, expected=None):
             "geometry",
             project=work.name,
             precise=True,
+            hybrid=True,
             watchReceive=True,
             on_wait=observe,
             timeout=2400,
@@ -879,9 +1046,26 @@ def fresh_assembly(source, name, progress, cancelled, *, expected=None):
         proceed()
         base = work / "baseline.sc"
         try:
-            mesh_source(work, work / "geometry.sc", precise=True)
+            index = read(work / "mesh-index.json")
+            mixed = any(
+                rows and k not in index.get("precise", {})
+                for k, rows in index["items"].items()
+            )
+            mesh_source(
+                work, work / "geometry.sc", precise="available" if mixed else True
+            )
             report = repair(work, work / "geometry.sc", base, False)
-            report["solidBodies"] = verify_solids(work, base)
+            if mixed:
+                counts = Counter([index["root"]] + [x["type"] for x in index["nodes"]])
+                count = sum(
+                    counts[k] * len(v)
+                    for k, v in index["items"].items()
+                    if k not in index["precise"]
+                )
+                meta["warnings"].append(f"{count} ボディは表示用メッシュです。")
+                meta["geometryMode"] = "mixed"
+            else:
+                report["solidBodies"] = verify_solids(work, base)
         except (KeyError, ValueError, RuntimeError, subprocess.SubprocessError):
             proceed()
             from assembly import import_assembly
@@ -901,15 +1085,10 @@ def fresh_assembly(source, name, progress, cancelled, *, expected=None):
         write(work / "fusion.json", meta)
         proceed()
         data = inventory(work)
-        collect(work, indices(data), progress, cancelled)
+        collect(work, machining_indices(data), progress, cancelled)
         proceed()
-        data = library_map(work, work)
         try:
-            out = upgrade(work, data, progress, cancelled)
-            info = read(out / "fusion.json")
-            info.pop("origin", None)
-            write(out / "fusion.json", info)
-            return out
+            return compile_fresh(work, data, progress, cancelled)
         except (ValueError, RuntimeError, subprocess.SubprocessError) as exc:
             proceed()
             # Keep the verified assembly and every unmapped source operation.
@@ -938,3 +1117,35 @@ def fresh_assembly(source, name, progress, cancelled, *, expected=None):
 
             (LIB / "operation-index" / (work.name + ".json")).unlink(missing_ok=True)
             shutil.rmtree(work, ignore_errors=True)
+
+
+def compile_fresh(work, data, progress, cancelled):
+    from assembly_timeline import machining_indices, upgrade
+    from operation_frames import store_assets, bind
+
+    data["canPosition"] = True
+    if (work / "frames.json").is_file():
+        data["assets"] = store_assets(work, fresh=True)
+        bind(data, read(work / "frames.json"))
+    out = upgrade(work, data, progress, cancelled)
+    info = read(out / "fusion.json")
+    info.pop("origin", None)
+    recipe = read(out / "inline.json")
+    wanted = set(machining_indices(data))
+    bound = {row["index"] for row in recipe["bindings"]}
+    info["inAssembly"] = {
+        "confirmed": len(bound & wanted),
+        "total": len(wanted),
+    }
+    sketch_only = {x["index"] for x in recipe["bindings"] if x.get("geometryOnly")}
+    if sketch_only:
+        info["inAssembly"]["sketchOnly"] = len(sketch_only)
+        info["warnings"].append(
+            f"編集できる操作のうち {len(sketch_only)} 件はスケッチの曲線だけを編集できます。ボディの加工や拘束との連動は復元していません。"
+        )
+    if wanted - bound:
+        info["warnings"].append(
+            f"組立内で個別編集できる加工・スケッチ・作業平面は {len(bound & wanted)} / {len(wanted)} 件です。ほかの操作は元の設計で確認してください。"
+        )
+    write(out / "fusion.json", info)
+    return out

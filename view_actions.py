@@ -37,6 +37,19 @@ def transfer(job, requests, locations, local, allow):
 
             progress("確認中")
             try:
+                if operation == "assembly_file":
+                    from linked_export import local_copy
+
+                    check(
+                        sync.projects().get(sync.validated(row.path)) == row.f,
+                        "作業中の SC を確認してください。",
+                    )
+                    target = local_copy(
+                        row.f, row.path, session, progress, job.cancelled
+                    )
+                    if target:
+                        completed.append((row, str(target)))
+                    continue
                 if operation in ("recompute", "operations"):
                     from offline_parts import replay_copy
                     from cloud_library import fusion_running
@@ -145,6 +158,20 @@ def transfer(job, requests, locations, local, allow):
                     continue
                 scope = scope_for(row, locations)
                 folder = sync.ROOT / row.folder
+                if operation == "assembly_import":
+                    from operation_links import fresh_cloud
+
+                    f = fresh_cloud(row, scope, session, progress, job.cancelled)
+                    if not f or job.cancelled():
+                        break
+                    dest = library.place(f, list(Path(row.folder).parts))
+                    db = read(sync.BINDING)
+                    new = sync.entry(dest, f)
+                    new.update(detached=True, localOnly=True)
+                    db["files"][sync.validated(dest)] = new
+                    sync.store(db)
+                    completed.append((row, dest))
+                    continue
                 if operation == "source":
                     import source_bundle as sources
 
@@ -394,7 +421,11 @@ def transfer(job, requests, locations, local, allow):
                 pending = replace(row, path=exc.dest, name=exc.dest.stem)
                 errors.append(((pending, operation, None), str(exc)[:500]))
             except Exception as exc:
-                if job.cancelled() and operation == "refresh" and opts:
+                if job.cancelled() and (
+                    operation in ("assembly_file", "assembly_import")
+                    or operation == "refresh"
+                    and opts
+                ):
                     break
                 errors.append((request, str(exc)[:400]))
         if session.active:

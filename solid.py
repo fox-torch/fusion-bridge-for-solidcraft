@@ -60,36 +60,43 @@ def cli_process(args, *, timeout, payload=None, on_wait=None):
         )
     import time
     import signal
+    from tempfile import TemporaryFile
 
     end = time.monotonic() + timeout
-    with subprocess.Popen(
-        args,
-        stdin=subprocess.PIPE if payload is not None else subprocess.DEVNULL,
-        stdout=subprocess.PIPE,
-        stderr=subprocess.PIPE,
-        text=True,
-        start_new_session=True,
-    ) as child:
-        try:
-            while True:
-                try:
-                    stdout, stderr = child.communicate(input=payload, timeout=0.4)
-                    return subprocess.CompletedProcess(
-                        args, child.returncode, stdout, stderr
-                    )
-                except subprocess.TimeoutExpired:
-                    payload = None
-                    on_wait()
-                    if time.monotonic() >= end:
-                        raise
-        except BaseException:
-            if child.poll() is None:
-                try:
-                    os.killpg(child.pid, signal.SIGKILL)
-                except ProcessLookupError:
-                    pass
-            child.communicate()
-            raise
+    # Retrying communicate after a timeout can leave a partially written
+    # stdin pipe open. Large sketch batches must reach EOF even if the CLI
+    # spends the first poll interval opening the assembly.
+    with TemporaryFile() as stream:
+        if payload is not None:
+            stream.write(payload.encode("utf-8"))
+            stream.seek(0)
+        with subprocess.Popen(
+            args,
+            stdin=stream if payload is not None else subprocess.DEVNULL,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+            text=True,
+            start_new_session=True,
+        ) as child:
+            try:
+                while True:
+                    try:
+                        stdout, stderr = child.communicate(timeout=0.4)
+                        return subprocess.CompletedProcess(
+                            args, child.returncode, stdout, stderr
+                        )
+                    except subprocess.TimeoutExpired:
+                        on_wait()
+                        if time.monotonic() >= end:
+                            raise
+            except BaseException:
+                if child.poll() is None:
+                    try:
+                        os.killpg(child.pid, signal.SIGKILL)
+                    except ProcessLookupError:
+                        pass
+                child.communicate()
+                raise
 
 
 def run(commands, src=None, dst=None, *, on_wait=None):

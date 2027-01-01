@@ -85,7 +85,11 @@ def mesh_source(f, out, root_model=None, *, precise=False):
     ) as z:
 
         def feature(cid, typ, name):
-            if precise and index["items"][typ]:
+            if (
+                precise
+                and index["items"][typ]
+                and (precise != "available" or typ in index.get("precise", {}))
+            ):
                 definition = index.get("precise", {}).get(typ)
                 check(definition is not None, "一部の部品で精密形状を取得できません。")
                 file = definition["file"]

@@ -29,7 +29,7 @@ def exercise():
                 component=i,
                 id=i,
                 transform=None,
-                grounded=False,
+                grounded=i == 1,
                 name="Part" + uuid.uuid4().hex[:8],
             )
         )
@@ -59,6 +59,32 @@ def exercise():
                 volume=math.pi * radius**2 * z,
                 bbox=dict(min=[x - radius, -radius, 0], max=[x + radius, radius, z]),
             )
+    # Round a vertical box edge. Its native extrusion, fillet and a moving
+    # joint must survive a single edit pass in the complete assembly.
+    box = spec["features"][1]
+    x, y, _ = box["corner"]
+    spec["features"].append(
+        dict(
+            type="fillet",
+            id=n + 1,
+            name="Corner",
+            component=2,
+            edges=[[x, y, box["height"] / 2]],
+            radius=1,
+        )
+    )
+    spec["measure"][1]["volume"] -= box["height"] * (1 - math.pi / 4)
+    spec["joints"].append(
+        dict(
+            name="Travel",
+            type="slider",
+            a=1,
+            b=2,
+            point=[0, 0, 0],
+            axis=[1, 0, 0],
+            limits=[[-2.456789, 5.123456]],
+        )
+    )
     write(build / "model.json", spec)
     rpc("rebuild", project=author.name, build=build.name, embed=False)
     source = build / "design.f3d"
@@ -71,7 +97,12 @@ def exercise():
     model = document(base)
     operations = [v for v in model["features"] if v["type"] == "extrude"]
     assert len(operations) == n == len(model["occurrences"])
-    commands = []
+    (fillet,) = [v for v in model["features"] if v["type"] == "fillet"]
+    (joint,) = model["assembly"]["joints"]
+    commands = [
+        ("timeline.edit", dict(feature=fillet["id"], set=dict(radius="1.25 mm"))),
+        ("joint.drive", dict(joint=joint["id"], value=1.5)),
+    ]
     for op in operations:
         value = (
             float(op["extent"]["distance"].removesuffix(" mm"))
@@ -102,8 +133,16 @@ def exercise():
     prepare(dest, "patch", target)
     assert len(read(target / "changes.json")["inline"]["extrusions"]) == n
     assert len(read(target / "changes.json")["inline"]["circles"]) == len(circles)
+    changes = read(target / "changes.json")
+    assert len(changes["inline"]["fillets"]) == len(changes["motion"]) == 1
     result = finish(target, "patch", True)
     assert result["verified"] and result["occurrences"] == n and result["bodies"] == n
+    (drive,) = read(target / "returned.json")["joints"][0]["values"]
+    assert math.isclose(drive["base"], 1.5)
+    assert all(
+        math.isclose(x, y, abs_tol=1e-9)
+        for x, y in zip(drive["limits"], spec["joints"][0]["limits"][0])
+    )
     assert digest(source) == checksum
     print("Verified", n, "edited extrusions", result["timeline"], "timeline entries")
 

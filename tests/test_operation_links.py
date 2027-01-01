@@ -310,6 +310,25 @@ class Operations(TestCase):
         )
         self.assertEqual(result.stdout, "done\n")
 
+    def test_large_payload_survives_slow_assembly_open(self):
+        import sys
+        from solid import cli_process
+
+        polls = []
+        payload = "加工" * 120000
+        result = cli_process(
+            [
+                sys.executable,
+                "-c",
+                "import time,sys; time.sleep(0.65); print(len(sys.stdin.buffer.read()))",
+            ],
+            payload=payload,
+            timeout=5,
+            on_wait=lambda: polls.append(True),
+        )
+        self.assertTrue(polls)
+        self.assertEqual(int(result.stdout), len(payload.encode()))
+
     def test_ambiguous_snapshot_and_unmapped_history(self):
         from operation_frames import describe
 

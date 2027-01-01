@@ -231,6 +231,10 @@ class Library(G.Window):
         self.fresh.set_tooltip_text(
             "選択した版を Fusion から読み直して別ファイルに保存します"
         )
+        self.fresh_history = button("組立履歴を新規に取り込む…", self.import_assembly)
+        self.assembly_file = button(
+            "独立 F3D を別ファイルに書き出す…", self.assembly_export
+        )
         self.editable = button("作業コピーを受け取る…", self.receive_copy)
         self.receive_new = button("", self.receive_newer)
         self.ref = G.ComboBoxText()
@@ -281,6 +285,8 @@ class Library(G.Window):
             self.receive_new,
             self.editable,
             self.fresh,
+            self.fresh_history,
+            self.assembly_file,
             self.preview,
             self.ref,
             self.editions,
@@ -452,14 +458,19 @@ class Library(G.Window):
         self.info.set_text(text)
         self.info.set_tooltip_text(text)
 
-    def alert(self, title, detail, ask=False):
+    def alert(self, title, detail, ask=False, *, open_saved=False):
         dlg = G.MessageDialog(
             transient_for=self, modal=True, text=title, buttons=G.ButtonsType.NONE
         )
         dlg.format_secondary_text(detail[:1400])
         if ask:
-            dlg.add_button("キャンセル", G.ResponseType.CANCEL)
-        dlg.add_button("続ける" if ask else "閉じる", G.ResponseType.OK)
+            dlg.add_button(
+                "あとで開く" if open_saved else "キャンセル", G.ResponseType.CANCEL
+            )
+        dlg.add_button(
+            "今すぐ開く" if open_saved else "続ける" if ask else "閉じる",
+            G.ResponseType.OK,
+        )
         ok = dlg.run() == G.ResponseType.OK
         dlg.destroy()
         return ok
@@ -678,6 +689,17 @@ class Library(G.Window):
         self.recompute.set_visible(len(rows) == 1 and r.can_recompute)
         self.source.set_visible(
             bool(len(rows) == 1 and r.version and r.folder in self.locations)
+        )
+        self.assembly_file.set_visible(
+            bool(len(rows) == 1 and r.linked_timeline and r.path)
+        )
+        self.fresh_history.set_visible(
+            bool(
+                len(rows) == 1
+                and r.version
+                and r.folder in self.locations
+                and not r.rec.get("cloud", {}).get("pending")
+            )
         )
         self.fresh.set_visible(
             bool(
@@ -1170,6 +1192,37 @@ class Library(G.Window):
     def hide_after_open(self):
         if G.main_level():
             self.destroy()
+
+    def assembly_export(self):
+        row = self.row
+        if not row or self.busy:
+            return
+        launch = not ui.fusion_running()
+        if self.alert(
+            "独立した F3D を同じフォルダに作成しますか？",
+            "Fusion で指定版を再取得し、ルートの加工と変更後の部品配置を反映します。"
+            "部品内の加工履歴や外部リンクは再現されません。ジョイントは配置済みジョイントに変換され、剛性ジョイントのオフセットは配置に反映されます。"
+            "\n編集した SC を埋め込みます。クラウドには送信しません。"
+            + ("\n今回だけ Fusion を起動します。" if launch else ""),
+            True,
+        ):
+            self.run_requests([(row, "assembly_file", None)], allow=launch)
+
+    def import_assembly(self):
+        row = self.row
+        if not row or self.busy:
+            return
+        launch = not ui.fusion_running()
+        if self.alert(
+            f"{row.name}　v{row.revision} の組立履歴を取り込みますか？",
+            "指定版を Fusion で開き、同じフォルダに独立した SC を作ります。"
+            "原本と参照先には保存しません。外部参照の更新は追従しません。"
+            "\n変換できた加工だけを組立内で編集できます。手元の変更・過去の変換結果は使いません。"
+            "Fusion 自身のキャッシュは利用される場合があります。"
+            + ("\n今回だけ Fusion を起動します。" if launch else ""),
+            True,
+        ):
+            self.run_requests([(row, "assembly_import", None)], allow=launch)
 
     def download_again(self):
         row = self.row
@@ -1746,7 +1799,7 @@ class Library(G.Window):
             allow = self.launch.get_active()
         self.launch.set_active(False)
         need = any(
-            op in ("versions", "refresh", "past", "fresh")
+            op in ("versions", "refresh", "past", "fresh", "assembly_import")
             or (op == "receive" and r.state == "クラウド")
             for r, op, _ in requests
         )
@@ -1775,6 +1828,8 @@ class Library(G.Window):
             self.message("保存内容を確認中")
         else:
             title = {
+                "assembly_file": "独立 F3D を作成中",
+                "assembly_import": "指定版の組立履歴を取得中",
                 "operations": "操作の対応と寸法を確認中",
                 "recompute": "履歴編集用コピーを作成中",
                 "source": "元の F3D と参照先を保存中",
@@ -1900,7 +1955,16 @@ class Library(G.Window):
             return
         if self.aborted and not failed:
             if all(
-                op in ("receive", "fresh", "past", "refresh", "versions", "source")
+                op
+                in (
+                    "receive",
+                    "fresh",
+                    "past",
+                    "refresh",
+                    "versions",
+                    "source",
+                    "assembly_import",
+                )
                 for _, op, _ in self.requests
             ):
                 self.interrupted = self.requests[len(done) :]
@@ -1931,6 +1995,10 @@ class Library(G.Window):
                 self.message(f"{len(done)} 件完了")
             return
         if len(done) == 1 and isinstance(done[0][1], str):
+            if self.requests[0][1] == "assembly_file":
+                self.message("独立 F3D を保存しました。")
+                self.alert("独立 F3D を保存しました", done[0][1])
+                return
             if self.requests[0][1] == "source":
                 self.message("元の F3D 一式を保存しました。")
                 self.alert("元の F3D 一式を保存しました", done[0][1])
@@ -1949,6 +2017,7 @@ class Library(G.Window):
             if len(self.requests) == 1 and failed[0][0][1] in (
                 "receive",
                 "fresh",
+                "assembly_import",
                 "past",
             ):
                 self.message(
@@ -1972,6 +2041,20 @@ class Library(G.Window):
             if not batch and len(done) == 1 and isinstance(done[0][1], Path):
                 dest = done[0][1]
                 target = next((r for r in self.rows if r.path == dest), None)
+                if (
+                    target
+                    and target.f
+                    and self.requests[0][1] in ("assembly_import", "operations")
+                ):
+                    info = model.read(target.f / "fusion.json")
+                    count = info.get("inAssembly", {})
+                    if count:
+                        self.visit_folder(target.folder, target=target)
+                        heading = f"組立内で編集できる操作　{count['confirmed']} / {count['total']} 件"
+                        self.message(heading)
+                        detail = "\n".join([dest.name] + info.get("warnings", []))
+                        if not self.alert(heading, detail, True, open_saved=True):
+                            return
                 if (
                     target
                     and target.display_state
