@@ -85,11 +85,13 @@ def mesh_source(f, out, root_model=None, *, precise=False):
     ) as z:
 
         def feature(cid, typ, name):
-            if (
-                precise
-                and index["items"][typ]
-                and (not isinstance(precise, set) or typ in precise)
-                and (precise != "available" or typ in index.get("precise", {}))
+            if index["items"][typ] and (
+                any("blob" not in x for x in index["items"][typ])
+                or (
+                    precise
+                    and (not isinstance(precise, set) or typ in precise)
+                    and (precise != "available" or typ in index.get("precise", {}))
+                )
             ):
                 definition = index.get("precise", {}).get(typ)
                 check(definition is not None, "一部の部品で精密形状を取得できません。")

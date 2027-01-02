@@ -14,6 +14,57 @@ from native import changes_for, near
 from solid import check
 
 
+def child_replays(doc, inline, volumes):
+    """Promote edited, self-contained child profiles only after a complete solve."""
+    changed = [
+        (kind, item)
+        for kind, rows in inline.items()
+        for item in rows
+        if item.get("component")
+    ]
+    if not changed:
+        return {}
+    for kind, item in changed:
+        check(
+            kind == "extrusions"
+            and item.get("operation", 3) == 3
+            and item.get("owners")
+            and not item.get("historical"),
+            "子部品の独立出力は単一の新規ボディを作る押し出し距離に対応します。",
+        )
+    plans = {}
+    for _, item in changed:
+        features = [
+            x for x in doc["features"] if x.get("component") == item["component"]
+        ]
+        check(
+            [r["type"] for r in features] == ["sketch", "extrude"],
+            "複数の加工を含む子部品は独立出力できません。",
+        )
+        sk, ex = features
+        check(
+            ex["id"] == item["id"]
+            and ex["sketch"] == sk["id"]
+            and ex["operation"] == "new_body"
+            and len(ex["body_names"]) == 1
+            and sk["plane"]["type"] == "custom"
+            and all(not x.get("suppressed") for x in features)
+            and all(c["type"] in ("circle", "line") for c in sk["sketch"]["curves"]),
+            "子部品のスケッチと押し出しを照合できません。",
+        )
+        for path in item["owners"]:
+            check(path not in plans, "子部品の配置が重複しました。")
+            plans[path] = dict(
+                sketch=sk,
+                extrude=dict(ex, profiles=dict(type="all")),
+                distance=item["target"],
+            )
+    for path, plan in plans.items():
+        check(volumes.get(path, 0) > 0, "子部品の体積を確認できません。")
+        plan["volume"] = volumes[path]
+    return plans
+
+
 def plan(f, build):
     info = read(f / "fusion.json")
     check(
@@ -36,12 +87,11 @@ def plan(f, build):
         and not changes["cuts"]
         and not inline.get("planes")
         and all(
-            not row["component"] and not row.get("historical")
-            for values in inline.values()
-            for row in values
+            not row.get("historical") for values in inline.values() for row in values
         ),
         "独立 F3D の出力はルートの加工と剛性ジョイントの配置変更に対応しています。",
     )
+    replay = child_replays(doc, inline, changes.get("seriesVolumes", {}))
     recipe = read(f / "inline.json")
     standalone = {
         x["index"]: x["id"]
@@ -70,7 +120,12 @@ def plan(f, build):
     ]
     if any(x["type"] in ("import", "mesh_import") for x in root):
         check(
-            not any(rows for k, rows in inline.items() if k != "sketches"),
+            not any(
+                not row["component"]
+                for k, rows in inline.items()
+                if k != "sketches"
+                for row in rows
+            ),
             "ルートの取込形状を変更できません。",
         )
         root = []
@@ -85,7 +140,13 @@ def plan(f, build):
         if parent:
             local = np.linalg.solve(mat(poses[parent]), local)
         tree.append(
-            dict(key=k, parent=parent, branch=k in parents, local=local.tolist())
+            dict(
+                key=k,
+                parent=parent,
+                branch=k in parents,
+                local=local.tolist(),
+                definition=n.get("type"),
+            )
         )
     joints = [
         x for i, x in enumerate(original["joints"]) if i not in mapping["missing"]
@@ -93,10 +154,18 @@ def plan(f, build):
     groups = [
         x for x in original["groups"] if not x["suppressed"] and len(x["members"]) > 1
     ]
+    check(set(replay) <= set(poses), "子部品の配置が見つかりません。")
     write(build / "changes.json", changes)
     write(
         build / "assembly.json",
-        dict(nodes=tree, joints=joints, groups=groups, root=root, guides=guides),
+        dict(
+            nodes=tree,
+            joints=joints,
+            groups=groups,
+            root=root,
+            guides=guides,
+            children=replay,
+        ),
     )
 
 
@@ -139,6 +208,7 @@ def verify(f, build):
         for x in spec["root"]
         if x["type"] == "extrude"
     ]
+    wanted.extend(x["distance"] for x in spec.get("children", {}).values())
     check(
         len(lengths) == len(wanted) and near(sorted(lengths), sorted(wanted)),
         "押し出し距離を確認できません。",
@@ -211,6 +281,7 @@ def verify(f, build):
         sourceSHA256=checksum,
         designSHA256=digest(build / "design.f3d"),
         groups=len(after["groups"]),
+        editedChildren=len(spec.get("children", {})),
         partial=True,
     )
 
@@ -299,6 +370,16 @@ def linked_copy(f, path, session, progress, cancelled, *, leave_open=False):
     saved = build / "source.sc"
     shutil.copyfile(path, saved)
     changes, _ = changes_for(f, saved, allow_unchanged=True)
+    if (f / "children.json").is_file():
+        parent_count = len(read(f / "original.json")["history"])
+        check(
+            all(
+                0 <= x["index"] < parent_count
+                for items in changes.get("inline", {}).values()
+                for x in items
+            ),
+            "外部の子部品が編集されています。「Fusion で開く」では受取時の参照版を維持するため、この変更は反映できません。編集は SC に残ります。単一の押し出し距離の変更は「F3D を書き出す」で独立コピーを作成できます。",
+        )
     check(
         not changes["motion"] and not changes["cuts"] and not changes["names"],
         "この接続や切り取りの変更は、参照元の履歴を保ったまま反映できません。",

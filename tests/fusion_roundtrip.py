@@ -95,8 +95,9 @@ def exercise():
             name="Guide",
             plane=dict(name="XY"),
             sketch=dict(
-                points=[dict(pos=[origin, 7]), dict(pos=[origin + 12, 15])],
+                points=[dict(pos=[origin, 7]), dict(pos=[origin + 12, 7])],
                 curves=[dict(type="line", id="l1", a=0, b=1)],
+                constraints=[dict(type="horizontal", l=0)],
             ),
         )
     )
@@ -123,10 +124,11 @@ def exercise():
         if row["kind"] == "sketch" and history[row["index"]][0] == "Guide"
     ]
     guide = next(x for x in model["features"] if x["id"] == guide_id)
+    assert any(c["type"] == "horizontal" for c in guide["sketch"]["constraints"])
     commands = [
         (
             "sketch.move_point",
-            dict(sketch=guide["id"], point="l1.end", to=[origin + 13, 16]),
+            dict(sketch=guide["id"], point="l1.end", to=[origin + 13, 7]),
         ),
         ("timeline.edit", dict(feature=fillet["id"], set=dict(radius="1.25 mm"))),
         ("joint.drive", dict(joint=joint["id"], value=1.5)),

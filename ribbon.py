@@ -1220,7 +1220,7 @@ class Library(G.Window):
         if self.alert(
             "独立した F3D を同じフォルダに作成しますか？",
             "Fusion で指定版を再取得し、ルートの加工と変更後の部品配置を反映します。"
-            "部品内の加工履歴や外部リンクは再現されません。ジョイントは配置済みジョイントに変換され、剛性ジョイントのオフセットは配置に反映されます。"
+            "子部品の加工は対応する単一押し出しの変更のみ反映し、それ以外は基準形状として複製します。外部リンクは残りません。ジョイントは配置済みジョイントに変換され、剛性ジョイントのオフセットは配置に反映されます。"
             + (
                 f"\n接続先が不明なジョイント {len(missing)} 件は単体ファイルに含まれません。残すには「Fusion で開く」を使ってください。"
                 if missing
@@ -1449,6 +1449,7 @@ class Library(G.Window):
         from operation_catalog import status
 
         copies = {str(x["index"] + 1) for x in ops if x.get("inline")}
+        children = {str(x["index"] + 1) for x in ops if x.get("document")}
         pending = {
             str(x["index"] + 1)
             for x in ops
@@ -1493,6 +1494,8 @@ class Library(G.Window):
             if data.get("linkedSource"):
                 note = "指定版と外部参照の版を照合して新しいコピーを作ります。原本と参照先には保存しません。"
             branch.set_tooltip_text(note)
+        if children:
+            note += "\n参照部品の履歴は「参照部品のみ」で確認できます。子部品の編集は SC に保存され、参照先には送信されません。"
         area.add(label(note, "small"))
         search = G.SearchEntry()
         search.set_placeholder_text("操作名・種類・寸法名・対応先で検索")
@@ -1506,6 +1509,9 @@ class Library(G.Window):
             f"加工未変換（{len(pending)}）",
         ):
             filters.append_text(item)
+        if children:
+            filters.append_text(f"参照部品のみ（{len(children)}）")
+            filters.append_text(f"参照部品の組立内編集（{len(children & copies)}）")
         filters.set_active(0)
         solidify = G.CheckButton(
             label="メッシュも照合し、確認できた形状を STEP に置換（数分）"
@@ -1587,11 +1593,14 @@ class Library(G.Window):
                     state = dim["scParam"] + (
                         "　" + state if links or dim.get("paths") else ""
                     )
+                if op.get("document"):
+                    state = f"参照部品・{op.get('placements', 0)} 配置　" + state
                 state = status(op) + "　" + state
                 name = dim.get("name", "")
                 expr = dim.get("expr") or ""
                 enabled = bool(
                     editable
+                    and not op.get("document")
                     and (not data.get("localFields") or name in data["localFields"])
                     and name
                     and expr
@@ -1708,10 +1717,12 @@ class Library(G.Window):
                     (selected == 1 and r[0] not in copies)
                     or (selected == 2 and not r[6])
                     or (selected == 3 and r[0] not in pending)
+                    or (selected == 4 and r[0] not in children)
+                    or (selected == 5 and (r[0] not in children or r[0] not in copies))
                 ):
                     continue
                 if all(q in " ".join(r[:6] + [r[7]]).casefold() for q in query):
-                    store.append(r[:7] + [edits.get(r[4], r[7])])
+                    store.append(r[:7] + [edits.get(r[4], r[7]) if r[6] else r[7]])
 
         entry.connect("changed", changed)
         selection.connect("changed", select)

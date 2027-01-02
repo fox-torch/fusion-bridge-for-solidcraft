@@ -299,9 +299,12 @@ def inventory(f, scan=None):
             report, doc, audit if (source / "original.json").is_file() else None
         )
     dims = optional(source, "dimensions", [])
-    return operation_map(
+    from external_history import append_operations
+
+    data = operation_map(
         audit, dims, optional(source, "targets", {}), doc, graph, mapping
     )
+    return append_operations(f, data)
 
 
 def archive(f):
@@ -737,7 +740,7 @@ def review_copy(f, row, scope, job, session, progress, allow):
                 }
                 for op in data["operations"]:
                     for dim in op["dimensions"]:
-                        if dim["name"] in fields:
+                        if not op.get("document") and dim["name"] in fields:
                             dim["expr"] = expressions[fields[dim["name"]]]
             data["canInspect"] = bool(stage and not inspected and indices(data))
             data["fresh"] = bool(stage and audit_at(stage).get("occ"))
@@ -836,7 +839,10 @@ def local_fields(f, data):
         d["name"]: d["scParam"]
         for op in data["operations"]
         for d in op["dimensions"]
-        if d.get("scParam") in allowed and not op["suppressed"] and not d.get("driven")
+        if not op.get("document")
+        and d.get("scParam") in allowed
+        and not op["suppressed"]
+        and not d.get("driven")
     }
 
 
@@ -900,7 +906,6 @@ def verify_reference_versions(work):
 def linked_assembly(
     work, version, name, progress, cancelled, observe, *, captured=False
 ):
-    from assembly import mesh_source, repair
     from assembly_timeline import machining_indices
     from operation_frames import collect
 
@@ -957,6 +962,19 @@ def linked_assembly(
     collect(work, indices, progress, cancelled, version)
     if cancelled():
         return
+    release_opened(work)
+    verify_reference_versions(work)
+    from external_history import capture
+
+    capture(work, progress, cancelled)
+    if cancelled():
+        return
+    return solve_linked(work, meta, progress, cancelled)
+
+
+def solve_linked(work, meta, progress, cancelled):
+    from assembly import mesh_source, repair
+
     verify_reference_versions(work)
     frames = optional(work, "frames", {})
     index = read(work / "mesh-index.json")
@@ -985,7 +1003,6 @@ def linked_assembly(
     data = inventory(work)
     if cancelled():
         return
-    check(indices == machining_indices(data), "履歴の順序が変化しました。")
     if not cancelled():
         return compile_fresh(work, data, progress, cancelled)
 
@@ -1182,6 +1199,29 @@ def compile_fresh(work, data, progress, cancelled):
         "confirmed": len(bound & wanted),
         "total": len(wanted),
     }
+    child_indices = {op["index"] for op in data["operations"] if op.get("document")}
+    if (work / "children.json").exists():
+        documents = read(work / "children.json")
+        unseen = sum(bool(x.get("unplaced")) for x in documents)
+        info["inAssembly"].update(
+            childHistory=len(child_indices),
+            childTotal=len(child_indices & wanted),
+            childConfirmed=len(child_indices & bound & wanted),
+            unplaced=unseen,
+        )
+        if unseen:
+            info["warnings"].append(f"参照先 {unseen} 件の配置を確認できません。")
+    relations = {
+        (row["index"], n)
+        for row in recipe["bindings"]
+        for n in range(len(row.get("relations", [])))
+    }
+    if relations:
+        info["inAssembly"]["relations"] = len(relations)
+    if recipe.get("unresolvedConstraints"):
+        info["warnings"].append(
+            f"スケッチ {len(recipe['unresolvedConstraints'])} 件の幾何拘束は再計算で一致しませんでした。"
+        )
     sketch_only = {x["index"] for x in recipe["bindings"] if x.get("geometryOnly")}
     removed = {x["index"] for x in recipe["bindings"] if x.get("historical")}
     protected = {

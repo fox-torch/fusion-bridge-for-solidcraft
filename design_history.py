@@ -352,8 +352,14 @@ def summary(path, f, rec, other=None):
     if f and info.get("inAssembly"):
         coverage = info["inAssembly"]
         lines.append(
-            f"親設計の加工・スケッチ・作業平面 {coverage['confirmed']} / {coverage['total']} 件に対応先があります。"
+            f"加工・スケッチ・作業平面 {coverage['confirmed']} / {coverage['total']} 件に対応先があります。"
         )
+        if coverage.get("childHistory"):
+            lines.append(
+                f"参照部品の履歴 {coverage['childHistory']} 件。加工等の対応 {coverage['childConfirmed']} / {coverage['childTotal']} 件を含みます。"
+            )
+        if coverage.get("relations"):
+            lines.append(f"SolidCraft で再計算した幾何拘束 {coverage['relations']} 件")
     elif info.get("geometryMode") == "solid":
         stats = info.get("stats", {})
         lines.append(

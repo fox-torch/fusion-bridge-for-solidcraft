@@ -945,6 +945,60 @@ def sketch_at(comp, z):
     return comp.sketches.add(plane)
 
 
+def replay_relation(sk, curves, pts, c):
+    """SC indices refer to the curve sequence, including construction curves."""
+    gc = sk.geometricConstraints
+    kind = c["type"]
+    fn = {
+        "perpendicular": "addPerpendicular2",
+        "parallel": "addParallel",
+        "collinear": "addCollinear",
+        "concentric": "addConcentric",
+        "tangent": "addTangent",
+        "equal": "addEqual",
+    }.get(kind)
+    if fn:
+        require(
+            getattr(gc, fn)(curves[c["a"]], curves[c["b"]]),
+            "幾何拘束を適用できません。",
+        )
+    elif kind in ("coincident", "horizontal_points", "vertical_points"):
+        fn = {
+            "coincident": "addCoincident",
+            "horizontal_points": "addHorizontalPoints",
+            "vertical_points": "addVerticalPoints",
+        }[kind]
+        require(getattr(gc, fn)(pts[c["p"]], pts[c["q"]]), "点の拘束を適用できません。")
+    elif kind == "midpoint":
+        require(gc.addMidPoint(pts[c["p"]], curves[c["l"]]), "中点を拘束できません。")
+    elif kind == "point_on_curve":
+        require(
+            gc.addCoincident(pts[c["p"]], curves[c["c"]]), "曲線上に拘束できません。"
+        )
+    elif kind in ("symmetric", "symmetric_lines"):
+        pair = (
+            (pts[c["p"]], pts[c["q"]])
+            if kind == "symmetric"
+            else (curves[c["a"]], curves[c["b"]])
+        )
+        require(gc.addSymmetry(*pair, curves[c["l"]]), "対称拘束を適用できません。")
+    else:
+        raise ValueError("スケッチ拘束未対応 " + kind)
+
+
+def curve_points(sk, raw, curves):
+    points = {0: sk.originPoint}
+    for c, obj in zip(raw["curves"], curves):
+        for key, attr in (
+            ("a", "startSketchPoint"),
+            ("b", "endSketchPoint"),
+            ("c", "centerSketchPoint"),
+        ):
+            if key in c:
+                points[c[key]] = getattr(obj, attr)
+    return points
+
+
 def profile_sketch(comp, f, d, sketches):
     def length(x):
         return d.fusionUnitsManager.evaluateExpression(literal(x), "mm") * 10
@@ -1015,7 +1069,7 @@ def profile_sketch(comp, f, d, sketches):
         pts = [local(p["pos"]) for p in raw["points"]]
         circles = []
         made = {}
-        lines = []
+        ordered = []
         for curve in raw["curves"]:
             if curve["type"] == "line":
                 a, b = curve["a"], curve["b"]
@@ -1023,7 +1077,6 @@ def profile_sketch(comp, f, d, sketches):
                     made.get(a, pts[a]), made.get(b, pts[b])
                 )
                 made[a], made[b] = obj.startSketchPoint, obj.endSketchPoint
-                lines.append(obj)
             elif curve["type"] == "circle":
                 obj = sk.sketchCurves.sketchCircles.addByCenterRadius(
                     pts[curve["c"]], curve["r"] / 10
@@ -1032,6 +1085,7 @@ def profile_sketch(comp, f, d, sketches):
                 made[curve["c"]] = obj.centerSketchPoint
             else:
                 raise ValueError("スケッチ曲線未対応 " + curve["type"])
+            ordered.append(obj)
             sketches[("curve", f["id"], curve["id"])] = obj
             obj.isConstruction = curve.get("construction", False)
         for c in raw.get("constraints", []):
@@ -1041,7 +1095,7 @@ def profile_sketch(comp, f, d, sketches):
                     if c["type"] == "horizontal"
                     else sk.geometricConstraints.addVertical
                 )
-                op(lines[c["l"]])
+                op(ordered[c["l"]])
             elif c["type"] in ("diameter", "radius"):
                 circ = circles[c["c"]]
                 pt = circ.centerSketchPoint.geometry.copy()
@@ -1059,7 +1113,7 @@ def profile_sketch(comp, f, d, sketches):
             elif c["type"] == "coincident" and 0 in (c["p"], c["q"]):
                 made[max(c["p"], c["q"])].isFixed = True
             else:
-                raise ValueError("スケッチ拘束未対応 " + c["type"])
+                replay_relation(sk, ordered, curve_points(sk, raw, ordered), c)
     sk.name = f["name"] if f["type"] == "sketch" else f["name"] + " profile"
     return sk
 
@@ -1603,6 +1657,31 @@ def read_snapshot(app, folder, p):
         dump(folder / "original.json", source)
         if source["history"]:
             capture_operations(d, folder, aliases)
+        if p.get("operationsOnly") and doc.documentReferences.count:
+            # Resolve each document boundary in its own design. An occurrence
+            # proxy higher in the tree may have no documentReference at all.
+            placements = {}
+            for occ in d.rootComponent.allOccurrences:
+                if not occ.isReferencedComponent:
+                    continue
+                ref = safe_attr(occ, "documentReference")
+                version = safe_attr(safe_attr(ref, "dataFile"), "versionId")
+                if version:
+                    placements.setdefault(version, []).append(
+                        named(occ.fullPathName, occ, aliases)
+                    )
+            dump(
+                folder / "references.json",
+                [
+                    dict(
+                        name=r.dataFile.name,
+                        version=r.dataFile.versionId,
+                        paths=placements.get(r.dataFile.versionId, []),
+                    )
+                    for r in doc.documentReferences
+                    if safe_attr(r, "dataFile")
+                ],
+            )
         if p.get("operationsOnly"):
             if p.get("exportSingle") and not doc.documentReferences.count:
                 require(
@@ -1837,14 +1916,30 @@ def geometry_index(app, folder, p, opened=None):
         precise = {}
         skipped = {}
 
-        def visit(c, key, raw=""):
+        # A Save As can preserve a component GUID in a *different* file.
+        # Compare live Fusion objects within each document boundary before
+        # reusing the mesh or STEP data of a previous occurrence.
+        definitions = {}
+
+        def definition(c, scope):
+            group = definitions.setdefault(c.id, [])
+            for ordinal, (pin, obj) in enumerate(group):
+                if pin == scope and obj == c:
+                    break
+            else:
+                ordinal = len(group)
+                group.append((scope, c))
+            return c.id if ordinal == 0 else f"{c.id}/{ordinal}"
+
+        def visit(c, key, raw="", scope=None):
+            ident = definition(c, scope)
             if len(nodes) % 32 == 0:
                 receive_checkpoint(
                     folder, p, f"形状を取得中（配置 {len(nodes):,} 件処理済み）"
                 )
-            if c.id not in items:
+            if ident not in items:
                 rows = []
-                items[c.id] = rows
+                items[ident] = rows
                 rows.extend(component_mesh(c, sub, p.get("full")))
                 if p.get("precise") and rows and (active is None or c.id in active):
                     receive_checkpoint(
@@ -1853,7 +1948,7 @@ def geometry_index(app, folder, p, opened=None):
                     try:
                         path = folder / f"definition-{len(items)}.step"
                         export_definition(app, d, c, path)
-                        precise[c.id] = dict(
+                        precise[ident] = dict(
                             file=path.name,
                             bodies=[
                                 dict(
@@ -1869,7 +1964,7 @@ def geometry_index(app, folder, p, opened=None):
                             ],
                         )
                     except Exception as exc:
-                        skipped[c.id] = str(exc)[:200]
+                        skipped[ident] = str(exc)[:200]
             for o in c.occurrences:
                 original = (raw + "+" if raw else "") + o.name
                 path = (
@@ -1888,20 +1983,27 @@ def geometry_index(app, folder, p, opened=None):
                         path = label + " [" + str(k) + "]"
                         k += 1
                     seen.add(path)
+                ref = (
+                    safe_attr(o, "documentReference")
+                    if o.isReferencedComponent
+                    else None
+                )
+                ref_version = safe_attr(safe_attr(ref, "dataFile"), "versionId")
                 nodes.append(
                     dict(
                         key=path,
+                        reference=ref_version,
                         parent=key,
                         transform=matrix(o),
                         grounded=bool(
                             safe_attr(o, "isGrounded", False)
                             or safe_attr(o, "isGroundToParent", False)
                         ),
-                        type=o.component.id,
+                        type=definition(o.component, ref_version or scope),
                         name=o.component.name,
                     )
                 )
-                visit(o.component, path, original)
+                visit(o.component, path, original, ref_version or scope)
 
         visit(root, "")
         dump(
@@ -2286,6 +2388,24 @@ def inline_sketches(d, plan, *, offset=0, apply=False, build=None):
         require(
             sk.parentComponent.parentDesign == d, "外部参照のスケッチを変更できません。"
         )
+        # Compare actual constraint operands and driving modes across recompute
+        # or archive reimport. Constraint enumeration order is not an identity.
+        relations = dict(
+            geometry=sorted(
+                json.dumps(v, sort_keys=True) for v in sketch_relations(sk)
+            ),
+            dimensions=sorted(
+                [x.objectType, bool(x.isDriving)] for x in sk.sketchDimensions
+            ),
+        )
+        record = build / f"sketch-{row['index']}-constraints.json"
+        if apply:
+            dump(record, relations)
+        else:
+            require(
+                json.loads(record.read_text(encoding="utf8")) == relations,
+                "再計算後にスケッチの拘束または駆動状態が変化しました。",
+            )
         curves = list(sk.sketchCurves)
         verify(curves, row["base" if apply else "target"])
         if not apply:
@@ -2426,10 +2546,14 @@ def inline_fillets(d, plan, build, apply):
         ft = ft.nativeObject or ft
         owners = [occ[k] for k in row["owners"]] or [root]
         require(
-            all(x == ft.parentComponent for x in owners) and ft.edgeSets.count == 1,
+            all(x == ft.parentComponent for x in owners)
+            and ft.edgeSets.count == row.get("edgeSetCount", 1)
+            and 0 <= row.get("edgeSet", 0) < ft.edgeSets.count,
             "フィレットの対応が異なります。",
         )
-        param = F.ConstantRadiusFilletEdgeSet.cast(ft.edgeSets.item(0)).radius
+        param = F.ConstantRadiusFilletEdgeSet.cast(
+            ft.edgeSets.item(row.get("edgeSet", 0))
+        ).radius
         require(
             param.unit == "mm"
             and not param.dependencyParameters.count
@@ -2806,7 +2930,7 @@ def change_native(app, folder, p):
         d = design(doc)
         expand(d)
         inline_circles(d, changes.get("inline"), build)
-        inline_sketches(d, changes.get("inline"), apply=False)
+        inline_sketches(d, changes.get("inline"), apply=False, build=build)
         inline_extrusions(d, changes.get("inline"), build)
         inline_fillets(d, changes.get("inline"), build, False)
         inline_moves(d, changes.get("inline"))
@@ -4224,6 +4348,58 @@ def frame_details(entity, root, typ):
     return data
 
 
+def sketch_relations(sk):
+    """Index the actual operands in the live sketch, never by coordinates."""
+    fields = {
+        "Horizontal": ("line",),
+        "Vertical": ("line",),
+        "Perpendicular": ("line", "curve"),
+        "Parallel": ("lineOne", "lineTwo"),
+        "Collinear": ("lineOne", "lineTwo"),
+        "Tangent": ("curveOne", "curveTwo"),
+        "Equal": ("curveOne", "curveTwo"),
+        "Concentric": ("entityOne", "entityTwo"),
+        "Coincident": ("point", "entity"),
+        "MidPoint": ("point", "midPointCurve"),
+        "Symmetry": ("entityOne", "entityTwo", "symmetryLine"),
+        "HorizontalPoints": ("pointOne", "pointTwo"),
+        "VerticalPoints": ("pointOne", "pointTwo"),
+    }
+    entities = []
+    labels = []
+    for i, c in enumerate(sk.sketchCurves):
+        entities.append(c)
+        labels.append([i, ""])
+        for name, k in (
+            ("startSketchPoint", "a"),
+            ("endSketchPoint", "b"),
+            ("centerSketchPoint", "c"),
+        ):
+            pt = safe_attr(c, name)
+            if pt:
+                entities.append(pt)
+                labels.append([i, k])
+
+    def index(obj):
+        if not obj:
+            return None
+        try:
+            return labels[entities.index(obj)]
+        except ValueError:
+            return None
+
+    rows = []
+    for rel in sk.geometricConstraints:
+        kind = rel.objectType.split("::")[-1].removesuffix("Constraint")
+        rows.append(
+            dict(
+                kind=kind,
+                refs=[index(safe_attr(rel, key)) for key in fields.get(kind, ())],
+            )
+        )
+    return rows
+
+
 def frame_geometry(app, d, root, folder, i, entity, record, prefix):
     """Capture the operands while they are still live, before a later delete."""
     typ = record["type"]
@@ -4287,6 +4463,10 @@ def frame_geometry(app, d, root, folder, i, entity, record, prefix):
                     ]
             curves.append(item)
         record.update(geometry=curves, plane=list(entity.transform.asArray()))
+        try:
+            record["relations"] = sketch_relations(entity)
+        except Exception as exc:
+            record["relationError"] = str(exc)[:140]
     if typ in ("Joint", "AsBuiltJoint"):
         record["kind"] = motion_info(entity)[0]
         for field in ("a", "b"):
@@ -4342,16 +4522,30 @@ def frame_input(app, d, folder, i, entity, record):
     """Fusion exposes Move inputs and extrusion profiles only before the feature."""
     if record["type"] == "FilletFeature":
         sets = entity.edgeSets
-        require(sets.count == 1, "複数のフィレット半径があります。")
-        edges = require(
-            F.ConstantRadiusFilletEdgeSet.cast(sets.item(0)), "可変半径です。"
-        )
-        record.update(radius=edges.radius.value * 10, tangent=edges.isTangentChain)
-        record["edges"] = []
-        for edge in edges.edges:
-            local = safe_attr(edge, "nativeObject") or edge
-            point = require(safe_attr(local, "pointOnEdge"), "エッジを特定できません。")
-            record["edges"].append([x * 10 for x in point.asArray()])
+        groups = []
+        for slot in range(sets.count):
+            edge_set = require(
+                F.ConstantRadiusFilletEdgeSet.cast(sets.item(slot)), "可変半径です。"
+            )
+            points = []
+            for edge in edge_set.edges:
+                local = safe_attr(edge, "nativeObject") or edge
+                point = require(
+                    safe_attr(local, "pointOnEdge"), "エッジを特定できません。"
+                )
+                points.append([x * 10 for x in point.asArray()])
+            require(points, "丸めるエッジがありません。")
+            groups.append(
+                dict(
+                    radius=edge_set.radius.value * 10,
+                    tangent=edge_set.isTangentChain,
+                    edges=points,
+                )
+            )
+        if len(groups) == 1:
+            record.update(groups[0])
+        elif groups:
+            record["edgeGroups"] = groups
     elif record["type"] == "MoveFeature":
         inputs = entity.inputEntities
         record["inputs"] = [[e.objectType, safe_attr(e, "name")] for e in inputs]
@@ -5015,7 +5209,7 @@ def linked_document(app, folder, p):
             "再現できない編集を含みます。",
         )
         inline_circles(d, inline, build, True, pinned=root)
-        inline_sketches(d, inline, offset=1, apply=True)
+        inline_sketches(d, inline, offset=1, apply=True, build=build)
         checked = {}
 
         def assign(param, old, target):
@@ -5063,11 +5257,15 @@ def linked_document(app, folder, p):
                 param = ft.extentOne.distance
             else:
                 require(
-                    F.FilletFeature.cast(ft) and ft.edgeSets.count == 1,
+                    F.FilletFeature.cast(ft)
+                    and ft.edgeSets.count == item.get("edgeSetCount", 1)
+                    and 0 <= item.get("edgeSet", 0) < ft.edgeSets.count,
                     "フィレットの種類が異なります。",
                 )
                 param = require(
-                    F.ConstantRadiusFilletEdgeSet.cast(ft.edgeSets.item(0)),
+                    F.ConstantRadiusFilletEdgeSet.cast(
+                        ft.edgeSets.item(item.get("edgeSet", 0))
+                    ),
                     "一定半径のフィレットが必要です。",
                 ).radius
 
@@ -5096,7 +5294,7 @@ def linked_document(app, folder, p):
         receive_checkpoint(build, p, "複製を再計算し、全履歴・参照版を再照合中")
         require(d.computeAll(), "アセンブリの再計算に失敗しました。")
         check_tree()
-        inline_sketches(d, inline, offset=1)
+        inline_sketches(d, inline, offset=1, build=build)
         inline_circles(d, inline, build, pinned=root)
         inline_moves(d, inline, pinned=root)
         if changes.get("seriesVolumes"):
@@ -5245,10 +5443,9 @@ def replay_guide(root, row, d):
     lines = [sketches[("curve", row["id"], c["id"])] for c in raw["curves"]]
     for constraint in raw["constraints"]:
         kind = constraint["type"]
-        require(
-            kind in ("length", "vertical", "horizontal"),
-            "単体出力で未対応のスケッチ拘束です。",
-        )
+        if kind not in ("length", "vertical", "horizontal"):
+            replay_relation(sketch, lines, curve_points(sketch, raw, lines), constraint)
+            continue
         line = lines[constraint["l"]]
         a, b = line.startSketchPoint, line.endSketchPoint
         if kind == "length":
@@ -5282,6 +5479,28 @@ def replay_guide(root, row, d):
         sketch.attributes.add("SolidCraftLink", "guideId", str(row["id"])),
         "スケッチの対応を記録できません。",
     )
+
+
+def verify_child_replay(comp, plan):
+    require(
+        comp.bRepBodies.count == 1 and comp.features.extrudeFeatures.count == 1,
+        "子部品の押し出しが変わりました。",
+    )
+    ft = comp.features.extrudeFeatures.item(0)
+    require(
+        abs(ft.extentOne.distance.value * 10 - plan["distance"]) < 1e-5,
+        "子部品の押し出し距離が異なります。",
+    )
+    props = comp.bRepBodies.item(0).getPhysicalProperties(
+        F.CalculationAccuracy.HighCalculationAccuracy
+    )
+    require(
+        math.isclose(props.volume * 1000, plan["volume"], rel_tol=1e-5, abs_tol=0.001),
+        "子部品の押し出し後の体積が異なります。",
+    )
+    sk = comp.sketches.itemByName(plan["sketch"]["name"])
+    require(sk, "子部品のスケッチがありません。")
+    check_guide(sk, plan["sketch"])
 
 
 def rebuild_linked(app, folder, p):
@@ -5339,6 +5558,7 @@ def rebuild_linked(app, folder, p):
 
         if not spec["root"]:
             clone(source, root)
+        replays = spec.get("children", {})
         defs = {}
         objects = {"": root}
         current = {}
@@ -5348,7 +5568,12 @@ def rebuild_linked(app, folder, p):
             k, parent = node["key"], node["parent"]
             part = occs[k].component
             owner = objects[parent]
-            key = (owner.id, part.id, k if node["branch"] else None)
+            key = (
+                owner.id,
+                part.id,
+                node.get("definition"),
+                k if node["branch"] or k in replays else None,
+            )
             placement = C.Matrix3D.create()
             for row in range(3):
                 for col in range(4):
@@ -5361,7 +5586,8 @@ def rebuild_linked(app, folder, p):
                 occ = owner.occurrences.addNewComponent(placement)
                 comp = occ.component
                 comp.name = part.name
-                clone(part, comp)
+                if k not in replays:
+                    clone(part, comp)
                 defs[key] = comp
             objects[k] = occ.component
             current[k] = (
@@ -5403,6 +5629,12 @@ def rebuild_linked(app, folder, p):
             replay(root, row, d, sketches)
         for row in spec["guides"]:
             replay_guide(root, row, d)
+        for path, plan in replays.items():
+            target = objects[path]
+            profiles = {}
+            replay(target, plan["sketch"], d, profiles)
+            replay(target, plan["extrude"], d, profiles)
+            verify_child_replay(target, plan)
         for i, j in enumerate(spec["joints"]):
             if not i % 10:
                 receive_checkpoint(
@@ -5457,6 +5689,12 @@ def rebuild_linked(app, folder, p):
         require(
             not probe.documentReferences.count, "独立 F3D に外部参照が残っています。"
         )
+        if replays:
+            by_path = {
+                o.fullPathName: o.component for o in d.rootComponent.allOccurrences
+            }
+            for key, plan in replays.items():
+                verify_child_replay(by_path[mapping[key]], plan)
         # Joint creation and snapshots can change timeline ordinals. Bind
         # only the tagged root sketches from this newly built archive.
         guides = {}

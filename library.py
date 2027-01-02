@@ -343,10 +343,32 @@ def history_sheet(f):
             edit_fields(f),
             True,
         )
+    history = list(a["history"])
     if (f / "inline.json").is_file():
         from assembly_timeline import machining_indices
 
-        history = a["history"]
+        if (f / "children.json").is_file():
+            scopes = read(f / "children.json")
+            page += table(
+                "参照部品の配置と履歴",
+                ["部品名", "配置数", "履歴数", "組立内の配置パス"],
+                [
+                    (
+                        x["name"],
+                        len(x.get("paths", [])),
+                        len(x.get("history", [])),
+                        " / ".join(x.get("paths", [])) or "配置未確認",
+                    )
+                    for x in scopes
+                ],
+            )
+            for scope in scopes:
+                history.extend(
+                    [
+                        [f"{scope['name']} / {k + 1} {h[0]}", *h[1:]]
+                        for k, h in enumerate(scope.get("history", []))
+                    ]
+                )
         operations = [
             dict(index=i, type=h[1].split("::")[-1], suppressed=h[2])
             for i, h in enumerate(history)
@@ -370,6 +392,9 @@ def history_sheet(f):
                 label = "作業平面（独立）"
             if any(r.get("fixedCurves") or r.get("fixedPoints") for r in rows):
                 label += "（投影・固定箇所あり）"
+            relations = max((len(r.get("relations", [])) for r in rows), default=0)
+            if relations:
+                label += f"　幾何拘束 {relations} 件"
             lengths = [p for r in rows for p in r.get("lengths", [])]
             if lengths:
                 label += "　長さ " + "、".join(lengths)
@@ -401,7 +426,7 @@ def history_sheet(f):
         ["順序", "名称", "種類", "抑制", "状態値"],
         [
             (i + 1, h[0], h[1].split("::")[-1], "抑制" if h[2] else "", h[3])
-            for i, h in enumerate(a["history"])
+            for i, h in enumerate(history)
         ],
         True,
     )

@@ -212,10 +212,15 @@ def compile_model(f, data, work, progress):
     frames = read(asset(data, "frames.json"))
     ops = data["operations"]
     check(
-        len(ops) == len(original["history"])
+        len(ops) >= len(original["history"])
+        and all(
+            x.get("document") and x["index"] == i
+            for i, x in enumerate(ops)
+            if i >= len(original["history"])
+        )
         and all(
             x["index"] == i and x["type"] == original["history"][i][1].split("::")[-1]
-            for i, x in enumerate(ops)
+            for i, x in enumerate(ops[: len(original["history"])])
         ),
         "操作の順序が一致しません。",
     )
@@ -253,6 +258,11 @@ def compile_model(f, data, work, progress):
     for cid, group in groups:
         existing = current[cid]
         if owners[cid] != 1 or not existing:
+            continue
+        # Use component.activate and the placement-local frame for external
+        # definitions, including repeated occurrences. Never promote them in
+        # world coordinates in the root-only fast path.
+        if any(r.get("document") for _, r in group):
             continue
         if len(existing) == 1 and (not rebuild or not cid):
             old = existing[0]
@@ -488,8 +498,14 @@ def edits(folder, before, after, parameters=None):
         result.setdefault("fillets", []).append(dict(item, target=val))
     for key in ("extrusions", "fillets", "planes"):
         for change in result.get(key, []):
-            siblings = [r for r in recipe[key] if r["index"] == change["index"]]
-            changed = [r for r in result[key] if r["index"] == change["index"]]
+
+            def same_operand(row):
+                return row["index"] == change["index"] and row.get(
+                    "edgeSet"
+                ) == change.get("edgeSet")
+
+            siblings = [r for r in recipe[key] if same_operand(r)]
+            changed = [r for r in result[key] if same_operand(r)]
             check(
                 len(changed) == len(siblings)
                 and all(near(x["target"], change["target"]) for x in changed),
@@ -501,8 +517,8 @@ def edits(folder, before, after, parameters=None):
             continue
         sk = x["sketch"]
         other = y["sketch"]
-        (constraint,) = sk["constraints"]
-        (updated,) = other["constraints"]
+        (constraint,) = [c for c in sk["constraints"] if c["type"] == "diameter"]
+        (updated,) = [c for c in other["constraints"] if c["type"] == "diameter"]
         (curve,) = sk["curves"]
         (edited,) = other["curves"]
         value = edited["r"] * 2
@@ -607,6 +623,10 @@ def machining_indices(data):
 def indices(data):
     from operation_frames import candidates
 
+    # A Fusion timeline marker belongs to a single document.
+    data = dict(
+        data, operations=[x for x in data["operations"] if not x.get("document")]
+    )
     return sorted(
         set(candidates(data))
         | {
@@ -699,6 +719,8 @@ def bind(data, recipe, model):
         op = data["operations"][row["index"]]
         if item["id"] not in op["features"]:
             op["features"].append(item["id"])
+        if row.get("relations"):
+            op["links"].append(f"幾何拘束 {len(row['relations'])} 件")
         if row.get("historical"):
             op["links"].append("削除前の加工（最終形状には残りません）")
         if row.get("geometryOnly"):
@@ -853,7 +875,11 @@ def upgrade(f, data, progress, cancelled, *, shapes=False, context=None):
             features = {x["id"]: x for x in b["features"]}
             added = set()
             for item in recipe["circles"]:
-                (c,) = features[item["id"]]["sketch"]["constraints"]
+                (c,) = [
+                    v
+                    for v in features[item["id"]]["sketch"]["constraints"]
+                    if v["type"] == "diameter"
+                ]
                 check(
                     c["type"] == "diameter" and near(item["base"], c["value"]),
                     "直径拘束が一致しません。",
@@ -882,11 +908,18 @@ def upgrade(f, data, progress, cancelled, *, shapes=False, context=None):
             b = document(path)
             from assembly_history import protect_sketch_links
 
-            if protect_sketch_links(b, recipe, read(asset(data, "frames.json"))):
+            from sketch_relations import solve_relations
+
+            frames = read(asset(data, "frames.json"))
+            if protect_sketch_links(b, recipe, frames):
                 protected = work / "protected.sc"
                 pack(path, protected, b, {})
                 verify_bodies(baseline, measures(protected, on_wait=observe))
                 path = protected
+            path = solve_relations(
+                path, recipe, frames, work, baseline, progress, observe
+            )
+            b = document(path)
         if info.get("linkedTimeline") and (f / "deferred.json").exists():
             path, recipe["shapes"] = precise_assembly(
                 f, base, path, work, info, progress, observe
@@ -917,6 +950,7 @@ def upgrade(f, data, progress, cancelled, *, shapes=False, context=None):
                 "pinned-links.json",
                 "dimensions.json",
                 "references.json",
+                "children.json",
                 "dutchman.json",
                 "history.json",
                 "mesh-index.json",

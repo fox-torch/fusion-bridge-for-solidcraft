@@ -63,6 +63,7 @@ def duplicate(
             "mapping.json",
             "aliases.json",
             "references.json",
+            "children.json",
             "pinned-links.json",
             "mesh-index.json",
             "model.link.json",

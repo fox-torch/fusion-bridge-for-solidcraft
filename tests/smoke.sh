@@ -34,6 +34,7 @@ python3 -B tests/test_assembly_timeline.py
 python3 -B tests/test_assembly_series.py
 python3 -B -m unittest discover -s tests -p test_assembly_history.py
 python3 -B -m unittest discover -s tests -p test_design_workflow.py
+python3 -B -m unittest discover -s tests -p test_external_history.py
 xvfb-run -a python3 -B tests/first_run.py
 cp "$base/mirror/index.json" "$HOME/before"
 bash install.sh --offline
